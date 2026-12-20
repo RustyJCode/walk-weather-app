@@ -18,7 +18,7 @@ Each forecast is a single SMS that shows when BoM issued it, so a text that
 arrives late, after you walk back into coverage, is still clear:
 
 ```
-Mon 11 Jan Cradle Mountain (BoM Sun 4:36pm): Showers. 6-14C. Rain 80%, 2 to 5 mm. Warnings: none.
+Mon 11 Jan Cradle Valley (BoM Sun 4:36pm): Showers. 6-14C. Rain 80%, 2 to 5 mm. Warnings: none.
 ```
 
 SMS needs very little signal (much less than mobile data), and the phone
@@ -33,8 +33,10 @@ unreachable), which is usually over by the next run. At most one alert every
 It's plain Python 3.11+ with no extra packages. It runs on any always-on
 Linux machine (a Raspberry Pi is plenty). Forecasts come from BoM's public FTP
 server (`ftp.bom.gov.au`); texts go through [ClickSend](https://www.clicksend.com/).
-New South Wales, Tasmania and South Australia are supported now. Other states
-need their BoM product IDs adding to `walkwx/bom.py`.
+New South Wales, the ACT, Tasmania, South Australia and Western Australia are
+supported. Each walk keeps its own state's clock: the evening text goes at
+4:30pm where the walk is, so 4:30pm in Perth for a WA walk. Other states need
+their BoM product IDs adding to `walkwx/bom.py`.
 
 **This is not an emergency warning service.** Keep using official apps and
 alerts (Hazards Near Me, TasALERT, the BoM app), and check conditions before
@@ -49,17 +51,29 @@ you go.
    cd ~/walkwx
    ```
 
-1. **The sheet.** Make a Google Sheet with these columns in the first row:
+1. **The sheet.** Download [`sheet/walk-schedule.xlsx`](sheet/walk-schedule.xlsx),
+   make a new Google Sheet, and choose File > Import > Upload > that file >
+   Replace spreadsheet. Set File > Settings > Locale to Australia.
 
-   | Date | State | BoM forecast place | Notes |
-   |---|---|---|---|
-   | 10/01/2027 | TAS | Cradle Mountain | Dove Lake circuit |
+   On the Schedule tab, type the first date in the yellow cell; the next 13
+   days fill in by themselves (drag the last date down for more). For each
+   walking day pick the State and the BoM forecast place nearest the walk from
+   the drop-downs, and leave rest days empty:
 
-   Dates can be `10/01/2027` (day first) or `2027-01-10`. For a drop-down of
-   valid places, run `python3 -m walkwx places NSW TAS > places.csv`, import it
-   into a second tab, and use Data > Data validation on the place column.
+   | Date | Day | State | BoM forecast place | Walk / notes | Check | BoM district |
+   |---|---|---|---|---|---|---|
+   | 10/01/2027 | Sun | TAS | Cradle Valley | Dove Lake circuit | OK | Central Plateau |
 
-   Then choose File > Share > Publish to web, pick the schedule tab and
+   Check and BoM district fill themselves in; Check turns red if the place
+   isn't in that state's list. The Places tab lists all of BoM's forecast
+   places (about 390). If BoM adds or renames places, rebuild the file with
+   `tools/make_sheet.py` (it needs the `openpyxl` package).
+
+   Using your own sheet instead works too: walkwx needs columns named Date,
+   State and BoM forecast place (Place, Location or Town also work), and
+   Notes if you like. Dates can be `10/01/2027` (day first) or `2027-01-10`.
+
+   Then choose File > Share > Publish to web, pick the Schedule tab and
    "Comma-separated values (.csv)", and publish. Anyone who has that link can
    read the sheet, so keep only dates, places and notes in it: phone numbers
    go in the config file below, never in the sheet.

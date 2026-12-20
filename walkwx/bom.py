@@ -24,10 +24,17 @@ FWO_DIR = "/anon/gen/fwo"
 TIMEOUT = 30  # seconds
 MAX_BYTES = 5_000_000  # the NSW forecast is about 0.75 MB
 
-# Precis forecast product for each state (checked against the server 2026-12-20).
-PRECIS_PRODUCTS = {"NSW": "IDN11060", "TAS": "IDT16710", "SA": "IDS10044"}
+# Precis forecast product for each state (checked against the server 2026-12-21).
+# The ACT's places are in the NSW file, in their own district.
+PRECIS_PRODUCTS = {"NSW": "IDN11060", "ACT": "IDN11060", "TAS": "IDT16710",
+                   "SA": "IDS10044", "WA": "IDW14199"}
 # BoM product IDs start with these letters for each state's office.
-STATE_PREFIX = {"NSW": "IDN", "TAS": "IDT", "SA": "IDS"}
+STATE_PREFIX = {"NSW": "IDN", "ACT": "IDN", "TAS": "IDT", "SA": "IDS", "WA": "IDW"}
+# Each walk's times (6am, 4:30pm, "today") are its own state's local time.
+STATE_TIMEZONE = {"NSW": "Australia/Sydney", "ACT": "Australia/Sydney",
+                  "TAS": "Australia/Hobart", "SA": "Australia/Adelaide",
+                  "WA": "Australia/Perth"}
+ACT_DISTRICT = "NSW_PW017"   # "Australian Capital Territory" in the NSW file
 
 
 class BomError(Exception):
@@ -160,9 +167,22 @@ class Forecast:
     product: str
     issued: datetime  # timezone-aware
     places: dict      # name.casefold() -> Place
+    districts: dict = field(default_factory=dict)  # district aac -> name, e.g. "Illawarra"
 
     def place(self, name):
         return self.places.get(name.strip().casefold())
+
+    def district_name(self, aac):
+        return self.districts.get(aac, aac)
+
+
+def in_state(place, state):
+    """NSW and the ACT share a forecast file; tell their places apart."""
+    if state == "ACT":
+        return place.district == ACT_DISTRICT
+    if state == "NSW":
+        return place.district != ACT_DISTRICT
+    return True
 
 
 def _text(node, tag, kind):
@@ -174,8 +194,11 @@ def _text(node, tag, kind):
 def parse_forecast(data, product="forecast"):
     root = _parse_xml(data, product)
     issued = _time(root.findtext("amoc/issue-time-local"), product)
-    places = {}
+    places, districts = {}, {}
     for area in root.iter("area"):
+        aac = area.get("aac", "")
+        if re.search(r"_PW\d+$", aac) and area.get("description"):
+            districts[aac] = area.get("description").strip()
         if area.get("type") != "location":
             continue
         place = Place(name=area.get("description", "").strip(),
@@ -198,15 +221,18 @@ def parse_forecast(data, product="forecast"):
             places[place.name.casefold()] = place
     if not places:
         raise BomError(f"{product}: no forecast places found")
-    return Forecast(product=product, issued=issued, places=places)
+    return Forecast(product=product, issued=issued, places=places, districts=districts)
 
 
 def get_forecast(bom, state):
+    """The forecast for one state's places."""
     try:
         product = PRECIS_PRODUCTS[state]
     except KeyError:
         raise BomError(f"no forecast product known for state {state!r}") from None
-    return parse_forecast(bom.fetch(f"{product}.xml"), product)
+    fc = parse_forecast(bom.fetch(f"{product}.xml"), product)
+    fc.places = {k: p for k, p in fc.places.items() if in_state(p, state)}
+    return fc
 
 
 # --------------------------------------------------------------------------

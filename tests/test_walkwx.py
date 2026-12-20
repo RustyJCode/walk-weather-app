@@ -28,9 +28,15 @@ D2 = date(2027, 1, 11)
 # Building stand-in BoM files
 # --------------------------------------------------------------------------
 
+DISTRICT_NAMES = {"TAS_PW003": "Central Plateau", "TAS_PW009": "South East",
+                  "NSW_PW005": "Sydney Metropolitan", "NSW_PW017": "Australian Capital Territory",
+                  "WA_PW009": "Lower West"}
+
+
 def forecast_xml(issued, places):
     """places: [(name, aac, district, {date: {precis, min, max, rain, amount}})]"""
-    areas = []
+    areas = [f'<area aac="{d}" description="{DISTRICT_NAMES[d]}" type="public-district"/>'
+             for d in sorted({p[2] for p in places}) if d in DISTRICT_NAMES]
     for name, aac, district, periods in places:
         fps = []
         for i, (d, p) in enumerate(sorted(periods.items())):
@@ -177,6 +183,12 @@ class Base(unittest.TestCase):
     def rt(self, now, files, **kw):
         return FakeRuntime(self.cfg, now, files, **kw)
 
+    def tick(self, rt, when):
+        """One cron run of `walkwx run` at local time `when`."""
+        rt.clock = when
+        rt.walks = None
+        return cli.run_all(rt)
+
 
 def at(d, hh, mm=0):
     return datetime(d.year, d.month, d.day, hh, mm, tzinfo=TZ)
@@ -195,6 +207,17 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(p.periods[D2].rain_amount, "2 to 5 mm")
         self.assertIsNone(p.periods[D1].min_t)
         self.assertIsNone(fc.place("Atlantis"))
+
+    def test_nsw_and_act_share_a_file_but_not_places(self):
+        data = forecast_xml("2027-01-10T16:00:00+11:00", [
+            ("Sydney", "NSW_PT131", "NSW_PW005", {D1: {"precis": "Sunny."}}),
+            ("Canberra", "NSW_PT027", "NSW_PW017", {D1: {"precis": "Hot."}})])
+        b = FakeBom({"IDN11060.xml": data})
+        nsw, act = bom.get_forecast(b, "NSW"), bom.get_forecast(b, "ACT")
+        self.assertEqual((sorted(nsw.places), sorted(act.places)), (["sydney"], ["canberra"]))
+        self.assertEqual(act.district_name("NSW_PW017"), "Australian Capital Territory")
+        self.assertEqual(act.district_name("NSW_PW999"), "NSW_PW999")
+        self.assertEqual(bom.STATE_PREFIX["ACT"], "IDN")
 
     def test_forecast_without_places_is_an_error(self):
         with self.assertRaises(bom.BomError):
@@ -274,6 +297,16 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(cols(["When date", "STATE", "Town"]), {"date": 0, "state": 1, "place": 2})
         with self.assertRaisesRegex(schedule.ScheduleError, "can't tell which column is the place"):
             cols(["Date", "State", "Parking place", "Start place"])
+
+    def test_dates_with_nothing_planned_are_rest_days(self):
+        text = ("Date,Day,State,BoM forecast place,Walk / notes,Check\n"
+                "10/01/2027,Sun,TAS,Cradle Mountain,Dove Lake,OK\n"
+                "11/01/2027,Mon,,,,\n"
+                "12/01/2027,Tue,TAS,,,\n")
+        walks, problems = schedule.parse(text, {"TAS"})
+        self.assertEqual(sorted(walks), [D1])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("no BoM forecast place", problems[0])
 
     def test_missing_columns(self):
         with self.assertRaises(schedule.ScheduleError):
@@ -384,12 +417,6 @@ class ForecastJobTests(Base):
                     ("1", "SWW", "SEV", "Future", "NEW", HEAT, [("TAS_PW003", "NEW")])]),
                 "IDT16710.amoc.xml": amoc_xml("IDT16710", "2027-01-10T04:00:00+11:00", [],
                                               product_type="F")}
-
-    def tick(self, rt, when):
-        """One cron run of `walkwx run` at local time `when`."""
-        rt.clock = when
-        rt.walks = None
-        return cli.run_all(rt)
 
     def test_run_sends_evening_text_once_after_afternoon_issue(self):
         rt = self.rt(at(D1, 16, 0), self.evening_files("2027-01-10T04:15:00+11:00"))
@@ -535,6 +562,34 @@ class ForecastJobTests(Base):
 # Warnings job
 # --------------------------------------------------------------------------
 
+class LocalTimeTests(Base):
+    """A WA walk keeps Perth time while the config's home is Hobart (3 hours ahead)."""
+    CSV = "Date,State,Place\n2027-01-11,WA,Perth\n"
+
+    def wa_files(self, issued="2027-01-10T13:00:00+08:00"):
+        return {"IDW14199.xml": forecast_xml(issued, [
+            ("Perth", "WA_PT053", "WA_PW009",
+             {D1: {"precis": "Sunny.", "max": "33"}, D2: {"precis": "Hot.", "min": "20", "max": "39"}})])}
+
+    def test_evening_text_at_half_past_four_perth_time(self):
+        rt = self.rt(at(D1, 16, 30), self.wa_files(), schedule_csv=self.CSV)
+        self.tick(rt, at(D1, 16, 30))          # 1:30pm in Perth
+        self.assertEqual(rt.sent, [])
+        self.tick(rt, at(D1, 19, 30))          # 4:30pm in Perth
+        self.assertEqual(len(rt.sent), 1)
+        self.assertEqual(rt.sent[0][0], "Mon 11 Jan Perth (BoM Sun 1:00pm): Hot. 20-39C. Warnings: none.")
+
+    def test_quiet_hours_by_the_walks_clock(self):
+        warning = amoc_xml("IDW21013", "2027-01-10T18:00:00+08:00", [
+            ("1", "SWW", "SEV", "Future", "NEW", "Severe Heatwave Warning for the Lower West District.",
+             [("WA_PW009", "NEW")])])
+        files = self.wa_files() | {"IDW21013.amoc.xml": warning}
+        rt = self.rt(at(D1, 22, 30), files, schedule_csv=self.CSV)   # 7:30pm in Perth
+        cli.warnings_job(rt)
+        self.assertEqual(len(rt.sent), 1)
+        self.assertTrue(rt.sent[0][0].startswith("BoM WARNING (Sun 6:00pm): Severe Heatwave"), rt.sent[0][0])
+
+
 class WarningsJobTests(Base):
     def files(self, *amocs):
         f = {"IDT16710.xml": tas_forecast(),
@@ -663,7 +718,7 @@ class CheckTests(Base):
         self.assertEqual(cli.check(rt), 1)
         out = self.out.getvalue()
         self.assertIn("'Hobarrt' is not a BoM forecast place (row 3). Did you mean: Hobart?", out)
-        self.assertIn("BoM TAS_PT100, district TAS_PW003  Dove Lake", out)
+        self.assertIn("Central Plateau district (TAS_PT100)  Dove Lake", out)
         self.assertIn("No walk (no texts) on: Mon 11 Jan, Tue 12 Jan", out)
         self.assertIn("This morning's text would look like this", out)
         self.assertIn("+614*****157", out)

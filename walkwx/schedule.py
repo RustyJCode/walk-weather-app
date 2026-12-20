@@ -129,6 +129,8 @@ def parse(text, known_states):
         if not any(c.strip() for c in row):
             continue
         raw_date, state, place = cell(row, "date"), cell(row, "state").upper(), cell(row, "place")
+        if not state and not place:
+            continue                     # a date with nothing planned: a rest day
         day = parse_date(raw_date)
         if day is None:
             problems.append(f"row {n}: cannot read the date {raw_date!r}")

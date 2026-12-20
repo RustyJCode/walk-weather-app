@@ -3,7 +3,8 @@
 # The real file holds your ClickSend key and people's phone numbers:
 # never commit it (it is in .gitignore).
 
-# NSW and Tasmania keep the same clock, so either works for both.
+# Your home time zone: used for failure alerts to the admin. Walk texts and
+# warnings always follow the clock of the state each walk is in.
 timezone = "Australia/Hobart"
 
 # Google Sheet: File > Share > Publish to web > the schedule tab > CSV > Publish,
@@ -28,10 +29,11 @@ group = [
 ]
 
 [times]
-# All times are in the timezone above, whatever the computer's own clock is.
-# `walkwx run` (from cron every 10 minutes) sends the morning text from
-# morning_at, using BoM's early forecast (issued about 4:15am), and the evening
-# text from evening_at, once BoM's afternoon issue (about 4pm) is there. A
+# All times are the walk's local time (Perth time for a WA walk), whatever the
+# computer's own clock is. `walkwx run` (from cron every 10 minutes) sends the
+# morning text from morning_at, using BoM's early forecast (issued about
+# 4:15am), and the evening text from evening_at, once BoM's afternoon issue is
+# there (about 4pm in NSW, ACT and Tasmania, 3:30pm in SA, 1pm in WA). A
 # forecast counts as new if it was issued after *_fresh_after today. If no new
 # issue arrives by the deadline, the latest is sent anyway: the text shows when
 # BoM issued it. Nothing is sent more than an hour after a deadline (for
@@ -40,10 +42,10 @@ morning_at = "06:00"
 morning_fresh_after = "03:00"
 morning_deadline = "07:30"
 evening_at = "16:30"
-evening_fresh_after = "15:00"
+evening_fresh_after = "12:00"
 evening_deadline = "18:00"
 
-# Between these times only urgent warnings (thunderstorms, severe weather,
+# Between these times (the walk's local time) only urgent warnings (thunderstorms, severe weather,
 # floods; anything BoM marks Immediate or Expected) are sent. Others wait
 # until the quiet hours end.
 quiet_hours = ["21:00", "06:00"]

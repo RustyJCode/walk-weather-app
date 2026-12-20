@@ -19,6 +19,7 @@ import re
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from . import bom as bomlib
 from . import config as configlib
@@ -135,6 +136,17 @@ def load_walks(rt):
     return rt.walks
 
 
+def walk_tz(walk):
+    return ZoneInfo(bomlib.STATE_TIMEZONE[walk.state])
+
+
+def walks_on(walks, now, days_ahead):
+    """Walks on their own local today (days_ahead=0) or tomorrow (1). Each
+    walk keeps its state's clock: 6pm in Hobart is 3pm in Perth."""
+    return [w for d, w in sorted(walks.items())
+            if now.astimezone(walk_tz(w)).date() + timedelta(days=days_ahead) == d]
+
+
 def in_quiet_hours(cfg, t):
     start, end = cfg.quiet_start, cfg.quiet_end
     if start <= end:
@@ -226,7 +238,7 @@ def warnings_job(rt, scheduled=False):
     cfg = rt.cfg
     now = rt.now()
     walks, _ = load_walks(rt)
-    upcoming = [walks[d] for d in (now.date(), now.date() + timedelta(days=1)) if d in walks]
+    upcoming = walks_on(walks, now, 0) + walks_on(walks, now, 1)
     if not upcoming:
         if not scheduled:
             print("No walk today or tomorrow; no warnings to check.")
@@ -250,10 +262,7 @@ def warnings_job(rt, scheduled=False):
         for w in upcoming:
             walks_in.setdefault(districts[key(w)], []).append(w)
         sent = st.setdefault("sent", {})
-        quiet = in_quiet_hours(cfg, now.time())
         held = st.setdefault("held", {})   # warnings held back tonight (not sent)
-        if not quiet:
-            held.clear()
         failures = []
 
         for w in found:
@@ -275,12 +284,14 @@ def warnings_job(rt, scheduled=False):
                 if not changes:
                     continue
                 urgent = is_urgent(hz) or any(sent.get(k, {}).get("urgent") for k, _, _, _ in changes)
-                if quiet and not urgent:
-                    hold_key = f"{w.id}/{hz.index}"
+                tz = walk_tz(walks_in[changes[0][1]][0])     # quiet hours where the walk is
+                hold_key = f"{w.id}/{hz.index}"
+                if not urgent and in_quiet_hours(cfg, now.astimezone(tz).time()):
                     if held.get(hold_key) != w.issued.isoformat():   # log it once, not every run
                         print(f"{now:%H:%M} quiet hours: holding {w.id} until morning: {hz.headline}")
                         held[hold_key] = w.issued.isoformat()
                     continue
+                held.pop(hold_key, None)
                 # One text per kind of change, so a walk whose district was
                 # cancelled isn't told the warning is new (or the other way round).
                 for change in ("NEW", "UPDATED", "CANCELLED"):
@@ -288,7 +299,7 @@ def warnings_job(rt, scheduled=False):
                     if not group:
                         continue
                     affected = [walk for _, d, _, _ in group for walk in walks_in[d]]
-                    text = messages.warning_sms(change, hz, w.issued, cfg.timezone, affected)
+                    text = messages.warning_sms(change, hz, w.issued, tz, affected)
                     failed = rt.send(text, cfg.group)
                     for k, _, phase, c in group:
                         sent[k] = record(w, hz, phase, c, now)
@@ -308,39 +319,48 @@ def warnings_job(rt, scheduled=False):
 # --------------------------------------------------------------------------
 
 def forecast_job(rt, kind, scheduled=False):
-    """Text the walk forecast: "morning" for today's walk, "evening" for tomorrow's.
+    """Text the walk forecast: "morning" for today's walk, "evening" for tomorrow's,
+    each by the walk's own local time.
 
     Run by hand it sends straight away, using BoM's latest forecast. From `run`
     (scheduled=True) it only acts between *_at and an hour after the deadline,
     and before the deadline only once BoM's new issue is there; otherwise it
     returns and the next run (10 minutes later) looks again."""
-    cfg = rt.cfg
     now = rt.now()
-    today = now.date()
+    walks, _ = load_walks(rt)
+    due = walks_on(walks, now, 0 if kind == "morning" else 1)
+    if not due and not scheduled:
+        print(f"No walk {'today' if kind == 'morning' else 'tomorrow'} in the schedule; "
+              "nothing to send.")
+    failed = []
+    for walk in due:
+        failed += send_forecast(rt, kind, walk, now, scheduled)
+    if failed:
+        raise PartialFailure(f"{kind} forecast not delivered to {', '.join(failed)}")
+    return 0
+
+
+def send_forecast(rt, kind, walk, now, scheduled):
+    """Returns the people it couldn't reach (empty list if none or not sent)."""
+    cfg = rt.cfg
+    tz = walk_tz(walk)
+    local_today = now.astimezone(tz).date()
     at_t, fresh_t, deadline_t = {
         "morning": (cfg.morning_at, cfg.morning_fresh_after, cfg.morning_deadline),
         "evening": (cfg.evening_at, cfg.evening_fresh_after, cfg.evening_deadline)}[kind]
-    target = today if kind == "morning" else today + timedelta(days=1)
-    fresh_after = datetime.combine(today, fresh_t, cfg.timezone)
-    deadline = datetime.combine(today, deadline_t, cfg.timezone)
-    if scheduled and not (datetime.combine(today, at_t, cfg.timezone) <= now
+    fresh_after = datetime.combine(local_today, fresh_t, tz)
+    deadline = datetime.combine(local_today, deadline_t, tz)
+    if scheduled and not (datetime.combine(local_today, at_t, tz) <= now
                           <= deadline + timedelta(hours=1)):
-        return 0
-
-    walks, _ = load_walks(rt)
-    walk = walks.get(target)
-    if walk is None:
-        if not scheduled:
-            print(f"No walk on {target} in the schedule; nothing to send.")
-        return 0
+        return []
 
     with state(rt, "forecasts") as st:
         sent = st.setdefault("sent", {})
-        done_key = f"{kind}:{target.isoformat()}"
+        done_key = f"{kind}:{walk.day.isoformat()}"
         if done_key in sent:
             if not scheduled:
-                print(f"The {kind} forecast for {target} was already sent; not sending it twice.")
-            return 0
+                print(f"The {kind} forecast for {walk.day} was already sent; not sending it twice.")
+            return []
 
         with rt.bom() as b:
             fc = bomlib.get_forecast(b, walk.state)
@@ -350,24 +370,22 @@ def forecast_job(rt, kind, scheduled=False):
                                f"{walk.state} (sheet row {walk.row})")
             fresh = fc.issued >= fresh_after
             if scheduled and not fresh and now < deadline:
-                print(f"{now:%H:%M} {kind}: BoM's forecast is still the {fc.issued:%a %H:%M} "
-                      "issue; looking again next run.")
-                return 0
+                print(f"{now:%H:%M} {kind}: BoM's forecast is still the "
+                      f"{fc.issued.astimezone(tz):%a %H:%M} issue; looking again next run.")
+                return []
             with state(rt, "cache") as cache:
                 warnings = scan_warnings(b, {walk.state}, now, cache)
 
         if not fresh:
-            print(f"Note: sending BoM's {fc.issued:%a %H:%M} forecast; no newer issue arrived.")
+            print(f"Note: sending BoM's {fc.issued.astimezone(tz):%a %H:%M} forecast; "
+                  "no newer issue arrived.")
         names = active_warning_names(warnings, place.district)
-        text = messages.forecast_sms(walk, place, fc.issued, cfg.timezone, names)
+        text = messages.forecast_sms(walk, place, fc.issued, tz, names)
         print(f"{now:%a %H:%M} {kind} message ({messages.length(text)} characters):\n{text}")
         failed = rt.send(text, cfg.group)
         sent[done_key] = {"at": now.isoformat(), "issued": fc.issued.isoformat()}
         prune(sent, now)
-
-    if failed:
-        raise PartialFailure(f"{kind} forecast not delivered to {', '.join(failed)}")
-    return 0
+    return failed
 
 
 # --------------------------------------------------------------------------
@@ -410,20 +428,20 @@ def check(rt):
             ok = False
         else:
             print(f"  {messages.day_label(d):<11} {w.state:<4}{p.name:<24} "
-                  f"BoM {p.aac}, district {p.district}  {w.notes}")
+                  f"{fc.district_name(p.district)} district ({p.aac})  {w.notes}")
 
     gaps = [upcoming[0] + timedelta(days=i) for i in range((upcoming[-1] - upcoming[0]).days + 1)]
     gaps = [d for d in gaps if d not in walks]
     if gaps:
         print("  No walk (no texts) on: " + ", ".join(messages.day_label(d) for d in gaps))
 
-    tomorrow = today + timedelta(days=1)
-    for label, d in (("This morning's text", today), ("This evening's text", tomorrow)):
-        w = walks.get(d)
-        p = forecasts.get(w.state).place(w.place) if w and w.state in forecasts else None
-        if w and p:
-            text = messages.forecast_sms(w, p, forecasts[w.state].issued, cfg.timezone, [])
-            print(f"\n{label} would look like this (warnings not checked here):\n  {text}")
+    now = rt.now()
+    for label, days_ahead in (("This morning's text", 0), ("This evening's text", 1)):
+        for w in walks_on(walks, now, days_ahead):
+            p = forecasts[w.state].place(w.place) if w.state in forecasts else None
+            if p:
+                text = messages.forecast_sms(w, p, forecasts[w.state].issued, walk_tz(w), [])
+                print(f"\n{label} would look like this (warnings not checked here):\n  {text}")
     print("\nAll good." if ok else "\nFix the problems above before you go.")
     return 0 if ok else 1
 

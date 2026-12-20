@@ -103,7 +103,7 @@ def load(path=None):
         raise ConfigError('times.quiet_hours: expected ["21:00", "06:00"]')
     t = {name: _time(times.get(name, default), f"times.{name}") for name, default in (
         ("morning_at", "06:00"), ("morning_fresh_after", "03:00"), ("morning_deadline", "07:30"),
-        ("evening_at", "16:30"), ("evening_fresh_after", "15:00"), ("evening_deadline", "18:00"))}
+        ("evening_at", "16:30"), ("evening_fresh_after", "12:00"), ("evening_deadline", "18:00"))}
     for kind in ("morning", "evening"):
         if not t[f"{kind}_fresh_after"] <= t[f"{kind}_at"] <= t[f"{kind}_deadline"]:
             raise ConfigError(f"times: need {kind}_fresh_after <= {kind}_at <= {kind}_deadline")
