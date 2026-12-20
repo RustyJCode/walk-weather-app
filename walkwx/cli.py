@@ -27,6 +27,9 @@ from . import messages, schedule as schedlib, sms
 URGENT_WORDS = re.compile(
     r"thunderstorm|severe weather|flash flood|flood warning|tsunami|emergency|bushfire", re.I)
 ALERT_GAP = timedelta(hours=6)       # at most one failure alert per job per 6 hours
+# Network trouble (BoM or Google or ClickSend unreachable) is usually over by the
+# next run, so it's only reported once it has lasted this long (3 runs).
+ALERT_AFTER = timedelta(minutes=25)
 KEEP_STATE = timedelta(days=21)
 
 
@@ -47,6 +50,7 @@ class Runtime:
         self.cfg = cfg
         self.dry_run = dry_run
         self.walks = None   # the schedule, read once per command
+        self.problems = []  # things the admin should hear about (e.g. a damaged state file)
 
     def now(self):
         return datetime.now(self.cfg.timezone)
@@ -74,24 +78,54 @@ def state(rt, name):
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             data = json.loads(path.read_text())
+            if not isinstance(data, dict):
+                raise ValueError("not a JSON object")
         except FileNotFoundError:
             data = {}
-        except ValueError:
-            print(f"warning: {path} was unreadable; starting it again", file=sys.stderr)
+        except ValueError as e:
+            # Keep the damaged file for a person to look at, and start afresh.
+            # Starting afresh can repeat texts already sent (better than missing one).
+            aside = path.with_name(f"{name}.damaged-{rt.now():%Y%m%d-%H%M%S}.json")
+            if not rt.dry_run:
+                os.replace(path, aside)
+            note = f"{path.name} was damaged ({e}); kept as {aside.name}. Some texts may repeat."
+            print(f"warning: {note}", file=sys.stderr)
+            rt.problems.append(note)
             data = {}
         try:
             yield data
         finally:
             if not rt.dry_run:
-                tmp = path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
-                os.replace(tmp, path)
+                save_json(path, data)
+
+
+def save_json(path, data):
+    """Write the whole file to disk before swapping it in, so a crash or power
+    cut leaves either the old file or the new one, never half of one."""
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(data, indent=1, sort_keys=True))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)                  # and the rename itself
+    finally:
+        os.close(fd)
 
 
 def prune(entries, now):
-    """Drop entries whose "at" time is older than KEEP_STATE."""
-    for key in [k for k, v in entries.items()
-                if datetime.fromisoformat(v.get("at", now.isoformat())) < now - KEEP_STATE]:
+    """Drop entries whose "at" time is older than KEEP_STATE. Entries that
+    can't be read are left alone rather than stopping the job."""
+    old = []
+    for key, value in entries.items():
+        try:
+            if datetime.fromisoformat(value["at"]) < now - KEEP_STATE:
+                old.append(key)
+        except (KeyError, TypeError, ValueError):
+            continue
+    for key in old:
         del entries[key]
 
 
@@ -247,17 +281,21 @@ def warnings_job(rt, scheduled=False):
                         print(f"{now:%H:%M} quiet hours: holding {w.id} until morning: {hz.headline}")
                         held[hold_key] = w.issued.isoformat()
                     continue
-                kinds = {c for _, _, _, c in changes}
-                change = next(c for c in ("NEW", "UPDATED", "CANCELLED") if c in kinds)
-                affected = [walk for _, d, _, _ in changes for walk in walks_in[d]]
-                text = messages.warning_sms(change, hz, w.issued, cfg.timezone, affected)
-                failed = rt.send(text, cfg.group)
-                for k, _, phase, c in changes:
-                    sent[k] = record(w, hz, phase, c, now)
-                verb = "would send" if rt.dry_run else "sent"
-                print(f"{now:%a %H:%M} {verb} warning ({change}): {hz.headline}")
-                if failed:
-                    failures.append(f"{w.id} not delivered to {', '.join(failed)}")
+                # One text per kind of change, so a walk whose district was
+                # cancelled isn't told the warning is new (or the other way round).
+                for change in ("NEW", "UPDATED", "CANCELLED"):
+                    group = [c for c in changes if c[3] == change]
+                    if not group:
+                        continue
+                    affected = [walk for _, d, _, _ in group for walk in walks_in[d]]
+                    text = messages.warning_sms(change, hz, w.issued, cfg.timezone, affected)
+                    failed = rt.send(text, cfg.group)
+                    for k, _, phase, c in group:
+                        sent[k] = record(w, hz, phase, c, now)
+                    verb = "would send" if rt.dry_run else "sent"
+                    print(f"{now:%a %H:%M} {verb} warning ({change}): {hz.headline}")
+                    if failed:
+                        failures.append(f"{w.id} not delivered to {', '.join(failed)}")
         prune(sent, now)
 
     if failures:
@@ -412,11 +450,11 @@ def test_sms(rt, everyone):
 
 def run_all(rt):
     """Everything that is due now. Cron runs this every 10 minutes."""
-    try:
-        load_walks(rt)              # read the sheet once, and alert once if it fails
-    except schedlib.ScheduleError as e:
-        print(f"{rt.now():%a %H:%M} schedule: {e}", file=sys.stderr)
-        alert_admin(rt, "schedule", str(e))
+    # Read the sheet once; if that fails, report it once (not once per job).
+    def read_schedule():
+        load_walks(rt)
+        return 0
+    if run_job(rt, "schedule", read_schedule) != 0:
         return 1
     rc = 0
     rc |= run_job(rt, "morning forecast", lambda: forecast_job(rt, "morning", scheduled=True))
@@ -428,7 +466,8 @@ def run_all(rt):
 # --------------------------------------------------------------------------
 
 def alert_admin(rt, job, reason):
-    """Tell the admin a job failed: not in quiet hours, at most every 6 hours."""
+    """Tell the admin something went wrong: not in quiet hours, and at most
+    once every 6 hours per job."""
     now = rt.now()
     if rt.dry_run:
         print(f"[dry run] would alert the admin: {messages.failure_sms(job, reason)}")
@@ -447,14 +486,48 @@ def alert_admin(rt, job, reason):
         print(f"could not send the failure alert: {e}", file=sys.stderr)
 
 
-def run_job(rt, job, fn):
+# Problems that won't fix themselves by the next run: alert straight away.
+LASTING = (JobError, PartialFailure, configlib.ConfigError)
+# Everything else (network trouble, mostly) only once it has lasted ALERT_AFTER.
+PASSING = (bomlib.BomError, schedlib.ScheduleError, sms.SmsError, OSError)
+
+
+def run_job(rt, job, fn, alert=True):
+    """Run one job. With alert=True (scheduled runs), failures are texted to
+    the admin; run by hand, they're only printed (you're there to see them)."""
     try:
-        return fn()
-    except (JobError, PartialFailure, bomlib.BomError, schedlib.ScheduleError,
-            sms.SmsError, configlib.ConfigError, OSError) as e:
-        print(f"{job}: {e}", file=sys.stderr)
-        alert_admin(rt, job, str(e))
-        return 1
+        result = fn()
+    except LASTING + PASSING as e:
+        print(f"{rt.now():%a %H:%M} {job}: {e}", file=sys.stderr)
+        if alert:
+            if isinstance(e, LASTING) or failing_since(rt, job) <= rt.now() - ALERT_AFTER:
+                alert_admin(rt, job, str(e))
+        result = 1
+    else:
+        if alert:
+            failing_since(rt, job, ok=True)
+    if alert and rt.problems:
+        alert_admin(rt, "state", " ".join(rt.problems))
+        rt.problems = []
+    return result
+
+
+def failing_since(rt, job, ok=False):
+    """Note a failure (or with ok=True, a success) of a scheduled job; returns
+    when its current run of failures began."""
+    now = rt.now()
+    if rt.dry_run:
+        return now
+    with state(rt, "failures") as st:
+        if ok:
+            st.pop(job, None)
+            return now
+        st.setdefault(job, now.isoformat())
+        try:
+            return datetime.fromisoformat(st[job])
+        except (TypeError, ValueError):
+            st[job] = now.isoformat()
+            return now
 
 
 def main(argv=None):
@@ -503,10 +576,12 @@ def main(argv=None):
         except (bomlib.BomError, schedlib.ScheduleError) as e:
             print(f"check: {e}", file=sys.stderr)
             return 1
-    if args.command == "test-sms":
-        return run_job(rt, "test-sms", lambda: test_sms(rt, args.group))
     if args.command == "run":
         return run_all(rt)
+    # Run by hand: errors are printed for you, not texted.
+    if args.command == "test-sms":
+        return run_job(rt, "test-sms", lambda: test_sms(rt, args.group), alert=False)
     if args.command == "warnings":
-        return run_job(rt, "warnings", lambda: warnings_job(rt))
-    return run_job(rt, f"{args.command} forecast", lambda: forecast_job(rt, args.command))
+        return run_job(rt, "warnings", lambda: warnings_job(rt), alert=False)
+    return run_job(rt, f"{args.command} forecast", lambda: forecast_job(rt, args.command),
+                   alert=False)

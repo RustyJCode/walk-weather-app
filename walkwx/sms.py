@@ -20,7 +20,8 @@ def mask(number):
 def send(text, people, username, api_key, dry_run=False):
     """Send `text` to each person ({"name", "number"}).
 
-    Returns the names of people it failed for (empty list = all sent).
+    Returns "name (ClickSend status)" for each person it failed for (empty
+    list = all sent).
     Raises SmsError if ClickSend could not be reached or refused everything.
     """
     if not people:
@@ -54,7 +55,8 @@ def send(text, people, username, api_key, dry_run=False):
     else:
         by_number = {m.get("to"): m.get("status") for m in replies}
         statuses = [by_number.get(p["number"]) for p in people]
-    failed = [p["name"] for p, s in zip(people, statuses) if s != "SUCCESS"]
+    failed = [f"{p['name']} ({s or 'no status'})" for p, s in zip(people, statuses)
+              if s != "SUCCESS"]
     if len(failed) == len(people):
         raise SmsError("ClickSend accepted the request but sent no messages: "
                        + ", ".join(sorted({str(s) for s in statuses})))

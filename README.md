@@ -24,9 +24,11 @@ Mon 11 Jan Cradle Mountain (BoM Sun 4:36pm): Showers. 6-14C. Rain 80%, 2 to 5 mm
 SMS needs very little signal (much less than mobile data), and the phone
 network holds messages for a while when a phone is out of range.
 
-If something goes wrong (BoM unreachable, a misspelt place, ClickSend out of
-credit), the admin gets a text saying so: at most one every 6 hours per job,
-and none overnight.
+If something goes wrong, the admin gets a text saying so: at once for problems
+that won't fix themselves (a misspelt place, someone's text not delivered),
+and after half an hour for network trouble (BoM, Google or ClickSend
+unreachable), which is usually over by the next run. At most one alert every
+6 hours per job, and none overnight.
 
 It's plain Python 3.11+ with no extra packages. It runs on any always-on
 Linux machine (a Raspberry Pi is plenty). Forecasts come from BoM's public FTP
@@ -68,7 +70,7 @@ you go.
 3. **The config file.**
 
    ```
-   mkdir -p ~/.config/walkwx
+   mkdir -p ~/.config/walkwx ~/.local/state/walkwx
    cp config.example.toml ~/.config/walkwx/config.toml
    chmod 600 ~/.config/walkwx/config.toml
    ```
@@ -96,7 +98,30 @@ you go.
    ```
 
    `run` works out what's due in the config's time zone, whatever the
-   computer's own clock is set to.
+   computer's own clock is set to. (The log folder must exist before cron's
+   first run, which is why step 3 makes it.)
+
+   The log only grows by a few lines a day. To keep it small anyway, this
+   second line starts a fresh log each month and keeps the previous one:
+
+   ```
+   0 4 1 * * mv -f $HOME/.local/state/walkwx/log.txt $HOME/.local/state/walkwx/log.previous.txt
+   ```
+
+## Updating
+
+```
+cd ~/walkwx
+git pull
+python3 -m unittest
+python3 -m walkwx check
+```
+
+Your settings (`~/.config/walkwx/config.toml`) and what walkwx has already
+sent (`~/.local/state/walkwx/`) live outside the code folder, so an update
+keeps them. If walkwx ever finds one of its state files damaged, it keeps the
+damaged copy next to it (`*.damaged-<date>.json`), starts that file afresh and
+tells the admin; a text or two may repeat.
 
 ## Commands
 
@@ -110,7 +135,8 @@ you go.
 | `test-sms [--group]` | Send a test text to the admin, or to everyone with `--group`. |
 
 `--dry-run` prints what would be sent instead of sending it. Use
-`--config PATH` for a config file somewhere else.
+`--config PATH` for a config file somewhere else. Commands you run by hand
+print their errors; only `run` (from cron) texts them to the admin.
 
 ## How warnings are chosen
 

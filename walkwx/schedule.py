@@ -56,17 +56,51 @@ def read_source(source):
     return text
 
 
-def _column(header):
-    h = header.strip().lower()
-    if "date" in h:
-        return "date"
-    if "state" in h:
-        return "state"
-    if "place" in h or "location" in h or "town" in h:
-        return "place"
-    if "note" in h or "walk" in h:
-        return "notes"
-    return None
+# Header names, matched after lower-casing and squeezing spaces. Exact names
+# win, in this order of preference; otherwise a header containing the keyword
+# is used, if only one does.
+EXACT = {
+    "date": ["date"],
+    "state": ["state"],
+    "place": ["bom forecast place", "forecast place", "bom place", "place", "location", "town"],
+    "notes": ["notes", "walk / notes", "walk/notes", "walk notes", "note", "walk"],
+}
+KEYWORDS = {"date": ("date",), "state": ("state",), "place": ("place", "location", "town"),
+            "notes": ("note",)}
+
+
+def _norm(header):
+    return " ".join(header.strip().lower().split())
+
+
+def find_columns(headers):
+    """{"date": index, ...} from the header row. Raises ScheduleError if a
+    column is missing or could be either of two headers."""
+    names = [_norm(h) for h in headers]
+    columns = {}
+    for field, preferred in EXACT.items():
+        for wanted in preferred:
+            if wanted in names:
+                columns[field] = names.index(wanted)
+                break
+    taken = set(columns.values())
+    for field, words in KEYWORDS.items():
+        if field in columns:
+            continue
+        hits = [i for i, n in enumerate(names)
+                if i not in taken and any(w in n for w in words)]
+        if len(hits) > 1:
+            raise ScheduleError(f"can't tell which column is the {field}: "
+                                + " or ".join(repr(headers[i].strip()) for i in hits)
+                                + f". Name one of them {field.title()!r}.")
+        if hits:
+            columns[field] = hits[0]
+            taken.add(hits[0])
+    missing = [c for c in ("date", "state", "place") if c not in columns]
+    if missing:
+        raise ScheduleError("the schedule's first row needs columns for: " + ", ".join(missing)
+                            + f" (found: {', '.join(headers) or 'nothing'})")
+    return columns
 
 
 def parse_date(text):
@@ -84,15 +118,7 @@ def parse(text, known_states):
     rows = list(csv.reader(io.StringIO(text)))
     if not rows:
         raise ScheduleError("the schedule is empty")
-    columns = {}
-    for i, header in enumerate(rows[0]):
-        name = _column(header)
-        if name and name not in columns:
-            columns[name] = i
-    missing = [c for c in ("date", "state", "place") if c not in columns]
-    if missing:
-        raise ScheduleError("the schedule's first row needs columns for: " + ", ".join(missing)
-                            + f" (found: {', '.join(rows[0]) or 'nothing'})")
+    columns = find_columns(rows[0])
 
     def cell(row, name):
         i = columns.get(name)

@@ -22,6 +22,7 @@ from datetime import date, datetime
 FTP_HOST = "ftp.bom.gov.au"
 FWO_DIR = "/anon/gen/fwo"
 TIMEOUT = 30  # seconds
+MAX_BYTES = 5_000_000  # the NSW forecast is about 0.75 MB
 
 # Precis forecast product for each state (checked against the server 2026-12-20).
 PRECIS_PRODUCTS = {"NSW": "IDN11060", "TAS": "IDT16710", "SA": "IDS10044"}
@@ -37,43 +38,82 @@ class BomError(Exception):
 # Downloading
 # --------------------------------------------------------------------------
 
+class _TooBig(Exception):
+    pass
+
+
+# Worth one more try: timeouts, dropped connections, and FTP's own
+# "try again later" (4xx) replies. A 5xx reply (no such file) is not.
+TRANSIENT = (OSError, EOFError, ftplib.error_temp, ftplib.error_reply)
+
+
 class Bom:
-    """One FTP session. Use as a context manager: `with Bom() as bom: ...`."""
+    """One FTP session. Use as a context manager: `with Bom() as bom: ...`.
+
+    Each download is tried twice: if the first try hits a temporary fault,
+    the session is reconnected and the download tried once more."""
 
     def __init__(self, host=FTP_HOST):
         self.host = host
         self.ftp = None
 
-    def __enter__(self):
+    def _connect(self):
         try:
             self.ftp = ftplib.FTP(self.host, timeout=TIMEOUT)
             self.ftp.login()
-        except (OSError, ftplib.Error) as e:
+        except (OSError, EOFError, ftplib.Error) as e:
             raise BomError(f"cannot connect to {self.host}: {e}") from None
+
+    def _close(self):
+        if self.ftp is None:
+            return
+        try:
+            self.ftp.quit()
+        except (OSError, EOFError, ftplib.Error):
+            self.ftp.close()
+        self.ftp = None
+
+    def __enter__(self):
+        self._connect()
         return self
 
     def __exit__(self, *exc):
-        try:
-            self.ftp.quit()
-        except (OSError, ftplib.Error, AttributeError):
-            if self.ftp is not None:
-                self.ftp.close()
+        self._close()
+
+    def _twice(self, what, action):
+        for attempt in (1, 2):
+            try:
+                return action()
+            except _TooBig:
+                raise BomError(f"{what} is larger than {MAX_BYTES // 1_000_000} MB; "
+                               "not what walkwx expects") from None
+            except TRANSIENT as e:
+                if attempt == 2:
+                    raise BomError(f"{what} failed twice: {e}") from None
+                self._close()
+                self._connect()
+            except ftplib.Error as e:
+                raise BomError(f"{what} failed: {e}") from None
 
     def fetch(self, name):
         """Download one file from the forecast directory, as bytes."""
-        buf = io.BytesIO()
-        try:
-            self.ftp.retrbinary(f"RETR {FWO_DIR}/{name}", buf.write)
-        except (OSError, ftplib.Error) as e:
-            raise BomError(f"cannot download {name}: {e}") from None
-        return buf.getvalue()
+        def action():
+            buf = io.BytesIO()
+
+            def write(block):
+                if buf.tell() + len(block) > MAX_BYTES:
+                    raise _TooBig()
+                buf.write(block)
+            self.ftp.retrbinary(f"RETR {FWO_DIR}/{name}", write)
+            if buf.tell() == 0:
+                raise BomError(f"{name} was empty")
+            return buf.getvalue()
+        return self._twice(f"downloading {name}", action)
 
     def list_names(self):
         """File names (without directory) in the forecast directory."""
-        try:
-            return [n.rsplit("/", 1)[-1] for n in self.ftp.nlst(FWO_DIR)]
-        except (OSError, ftplib.Error) as e:
-            raise BomError(f"cannot list {FWO_DIR}: {e}") from None
+        return self._twice(f"listing {FWO_DIR}", lambda: [
+            n.rsplit("/", 1)[-1] for n in self.ftp.nlst(FWO_DIR)])
 
 
 def _parse_xml(data, what):

@@ -92,6 +92,10 @@ def load(path=None):
     numbers = [p["number"] for p in group]
     if len(set(numbers)) != len(numbers):
         raise ConfigError("people.group: the same number is listed twice")
+    names = [p["name"].casefold() for p in group]
+    if len(set(names)) != len(names):
+        raise ConfigError("people.group: two people have the same name; make them different "
+                          "(failure alerts say who missed out by name)")
 
     times = raw.get("times", {})
     quiet = times.get("quiet_hours", ["21:00", "06:00"])

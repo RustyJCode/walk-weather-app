@@ -41,7 +41,14 @@ def shorten(text, limit):
     """Cut text to at most `limit` characters at a word boundary, adding '...'."""
     if length(text) <= limit:
         return text
-    cut = text[: max(0, limit - 3)]
+    budget = max(0, limit - 3)        # room for "..."
+    used, end = 0, 0
+    for ch in text:                   # count GSM units: some characters take two
+        used += 2 if ch in GSM_EXTENDED else 1
+        if used > budget:
+            break
+        end += 1
+    cut = text[:end]
     if " " in cut:
         cut = cut[: cut.rfind(" ")]
     return cut.rstrip(" ,.;:") + "..."

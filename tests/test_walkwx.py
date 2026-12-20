@@ -3,6 +3,7 @@ clock and ClickSend are all replaced with stand-ins.
 
 Run from the project folder:  python3 -m unittest -v
 """
+import ftplib
 import io
 import json
 import os
@@ -121,11 +122,14 @@ class FakeRuntime(cli.Runtime):
         self.sent = []          # (text, [names])
         self.fail_for = []      # names the fake ClickSend fails for
         self.boms = []
+        self.bom_down = False   # True: BoM can't be reached at all
 
     def now(self):
         return self.clock
 
     def bom(self):
+        if self.bom_down:
+            raise bom.BomError("cannot connect to ftp.bom.gov.au: timed out")
         b = FakeBom(self.files)
         self.boms.append(b)
         return b
@@ -263,6 +267,14 @@ class ScheduleTests(unittest.TestCase):
         self.assertTrue(any("31/02/2027" in p for p in problems))
         self.assertTrue(any("already on row 2" in p for p in problems))
 
+    def test_column_names(self):
+        cols = schedule.find_columns
+        self.assertEqual(cols(["Day", "Date", "State", "Parking place", "BoM forecast place", "Walk / notes"]),
+                         {"date": 1, "state": 2, "place": 4, "notes": 5})
+        self.assertEqual(cols(["When date", "STATE", "Town"]), {"date": 0, "state": 1, "place": 2})
+        with self.assertRaisesRegex(schedule.ScheduleError, "can't tell which column is the place"):
+            cols(["Date", "State", "Parking place", "Start place"])
+
     def test_missing_columns(self):
         with self.assertRaises(schedule.ScheduleError):
             schedule.parse("Date,Where\n2027-01-10,Hobart\n", {"TAS"})
@@ -318,6 +330,13 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(messages.parts("x" * 161), 2)
         self.assertEqual(messages.parts("x" * 307), 3)
 
+    def test_shorten_counts_double_characters(self):
+        for text in ("[" * 300, "a [b] " * 80, "€" + "x" * 600):
+            for limit in (160, 459):
+                cut = messages.shorten(text, limit)
+                self.assertLessEqual(messages.length(cut), limit, (text[:10], limit))
+                self.assertTrue(cut.endswith("..."))
+
     def test_warning_sms_is_at_most_three_parts(self):
         hz = bom.Hazard("1", "SWW", "SEV", "Immediate", "NEW", "Severe Thunderstorm " * 40, {})
         text = messages.warning_sms("NEW", hz, self.fc.issued, TZ, [self.walk()])
@@ -347,6 +366,9 @@ class ConfigTests(unittest.TestCase):
                 config.load(self.write(text))
         with self.assertRaises(config.ConfigError):
             config.load(self.write('schedule = "x"\n[people]\n'))
+        text = CONFIG_TOML.format(state="/tmp/x").replace('name = "Bob"', 'name = "ann"')
+        with self.assertRaisesRegex(config.ConfigError, "same name"):
+            config.load(self.write(text))
         with self.assertRaises(config.ConfigError):
             config.load("/nonexistent/walkwx.toml")
 
@@ -425,13 +447,55 @@ class ForecastJobTests(Base):
         self.assertTrue(rt.sent[0][0].startswith("Sun 10 Jan Cradle Mountain (BoM Sat 9:50pm)"))
         self.assertFalse((self.cfg.state_dir / "forecasts.json").exists())
 
-    def test_schedule_failure_alerts_once(self):
+    def test_schedule_failure_alerts_once_after_half_an_hour(self):
         rt = self.rt(at(D1, 10, 0), {}, schedule_csv="")
         self.assertEqual(self.tick(rt, at(D1, 10, 0)), 1)
-        self.tick(rt, at(D1, 10, 10))
-        self.assertEqual(len(rt.sent), 1)
+        for minute in (10, 20):
+            self.tick(rt, at(D1, 10, minute))
+        self.assertEqual(rt.sent, [])                   # could be a passing hiccup
+        for minute in (30, 40, 50):
+            self.tick(rt, at(D1, 10, minute))
+        self.assertEqual(len(rt.sent), 1)               # then one alert, not one a run
         self.assertEqual(rt.sent[0][1], ["Admin"])
         self.assertIn("walkwx schedule problem: the schedule is empty", rt.sent[0][0])
+
+    def test_passing_network_trouble_is_not_reported(self):
+        rt = self.rt(at(D1, 10, 0), {"IDT16710.xml": tas_forecast()})
+        rt.bom_down = True                              # BoM unreachable...
+        for minute in (0, 10):
+            self.tick(rt, at(D1, 10, minute))
+        rt.bom_down = False                             # ...then fine again
+        self.tick(rt, at(D1, 10, 20))
+        rt.bom_down = True                              # a new outage starts the clock again
+        for minute in (30, 40, 50):
+            self.tick(rt, at(D1, 10, minute))
+        self.assertEqual(rt.sent, [])
+        self.tick(rt, at(D1, 11, 0))
+        self.assertEqual(len(rt.sent), 1)
+        self.assertIn("walkwx warnings problem: cannot connect", rt.sent[0][0])
+
+    def test_damaged_state_file_is_kept_and_reported(self):
+        self.cfg.state_dir.mkdir(parents=True)
+        (self.cfg.state_dir / "warnings.json").write_text('{"sent": {"IDT21013/1/TAS_PW')
+        files = {"IDT16710.xml": tas_forecast()}
+        rt = self.rt(at(D1, 10, 0), files)
+        self.assertEqual(self.tick(rt, at(D1, 10, 0)), 0)
+        kept = list(self.cfg.state_dir.glob("warnings.damaged-*.json"))
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].read_text(), '{"sent": {"IDT21013/1/TAS_PW')
+        self.assertEqual(json.loads((self.cfg.state_dir / "warnings.json").read_text())["sent"], {})
+        self.assertEqual(len(rt.sent), 1)
+        self.assertEqual(rt.sent[0][1], ["Admin"])
+        self.assertIn("warnings.json was damaged", rt.sent[0][0])
+        self.assertEqual(list(self.cfg.state_dir.glob("*.tmp")), [])
+
+    def test_manual_commands_print_errors_but_dont_text(self):
+        csv_text = "Date,State,Place\n2027-01-11,TAS,Cradel Mountain\n"
+        rt = self.rt(at(D1, 9, 0), {"IDT16710.xml": tas_forecast()}, schedule_csv=csv_text)
+        self.assertEqual(cli.run_job(rt, "evening forecast",
+                                     lambda: cli.forecast_job(rt, "evening"), alert=False), 1)
+        self.assertEqual(rt.sent, [])
+        self.assertIn("is not a BoM forecast place", self.out.getvalue())
 
     def test_no_walk_no_text(self):
         rt = self.rt(at(D2, 16, 30), {"IDT16710.xml": tas_forecast()})
@@ -534,6 +598,22 @@ class WarningsJobTests(Base):
         self.assertEqual([t.split(" (")[0] for t, _ in rt.sent],
                          ["BoM WARNING", "BoM WARNING", "BoM warning UPDATED"])
 
+    def test_mixed_changes_in_one_issue_get_separate_texts(self):
+        csv_text = "Date,State,Place\n2027-01-10,TAS,Cradle Mountain\n2027-01-11,TAS,Hobart\n"
+        first = ("IDT21013.amoc.xml", amoc_xml("IDT21013", "2027-01-10T09:00:00+11:00", [
+            ("1", "SWW", "SEV", "Future", "NEW", HEAT, [("TAS_PW003", "NEW")])]))
+        rt = self.rt(at(D1, 10, 0), self.files(first), schedule_csv=csv_text)
+        cli.warnings_job(rt)
+        # Next issue: dropped for Cradle Mountain's district, added for Hobart's.
+        rt.files.update([("IDT21013.amoc.xml", amoc_xml("IDT21013", "2027-01-10T15:00:00+11:00", [
+            ("1", "SWW", "SEV", "Future", "REN", HEAT, [("TAS_PW003", "CAN"), ("TAS_PW009", "NEW")])]))])
+        cli.warnings_job(rt)
+        texts = [t for t, _ in rt.sent[1:]]
+        self.assertEqual(len(texts), 2, texts)
+        self.assertTrue(texts[0].startswith("BoM WARNING") and texts[0].endswith("Affects: Mon 11 Jan Hobart."))
+        self.assertTrue(texts[1].startswith("BoM warning cancelled")
+                        and texts[1].endswith("Affects: Sun 10 Jan Cradle Mountain."), texts[1])
+
     def test_other_districts_expired_and_cancelled_unseen_are_ignored(self):
         rt = self.rt(at(D1, 10, 0), self.files(
             self.heat("2027-01-10T09:00:00+11:00", "NEW", district="TAS_PW009"),
@@ -623,7 +703,7 @@ class SmsTests(unittest.TestCase):
 
     def test_partial_and_total_failure(self):
         with mock.patch("urllib.request.urlopen", return_value=clicksend_reply("SUCCESS", "INVALID_RECIPIENT")):
-            self.assertEqual(sms.send("hi", PEOPLE, "u", "k"), ["Bob"])
+            self.assertEqual(sms.send("hi", PEOPLE, "u", "k"), ["Bob (INVALID_RECIPIENT)"])
         with mock.patch("urllib.request.urlopen", return_value=clicksend_reply("X", "Y")):
             with self.assertRaises(sms.SmsError):
                 sms.send("hi", PEOPLE, "u", "k")
@@ -645,3 +725,61 @@ class SmsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StateTests(Base):
+    def test_prune_skips_unreadable_entries(self):
+        now = at(D1, 10, 0)
+        entries = {"old": {"at": (now - timedelta(days=30)).isoformat()},
+                   "new": {"at": now.isoformat()}, "no-time": {}, "bad": {"at": "yesterday"},
+                   "odd": "text"}
+        cli.prune(entries, now)
+        self.assertEqual(sorted(entries), ["bad", "new", "no-time", "odd"])
+
+
+class FakeFTP:
+    """Stands in for ftplib.FTP. `plan` is a list of what each RETR does, in order."""
+    plan = []
+    connections = 0
+
+    def __init__(self, host, timeout):
+        FakeFTP.connections += 1
+
+    def login(self):
+        pass
+
+    def quit(self):
+        pass
+
+    def close(self):
+        pass
+
+    def retrbinary(self, cmd, callback):
+        step = FakeFTP.plan.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        for i in range(0, len(step), 1000):
+            callback(step[i:i + 1000])
+
+
+class BomDownloadTests(unittest.TestCase):
+    def fetch(self, *plan):
+        FakeFTP.plan, FakeFTP.connections = list(plan), 0
+        with mock.patch("ftplib.FTP", FakeFTP), bom.Bom() as b:
+            return b.fetch("IDT16710.xml")
+
+    def test_one_retry_after_a_dropped_connection(self):
+        self.assertEqual(self.fetch(ConnectionResetError("reset"), b"<xml/>"), b"<xml/>")
+        self.assertEqual(FakeFTP.connections, 2)
+        with self.assertRaisesRegex(bom.BomError, "failed twice"):
+            self.fetch(TimeoutError("slow"), TimeoutError("slow"))
+
+    def test_no_retry_for_missing_file_and_checks_size(self):
+        with self.assertRaisesRegex(bom.BomError, "550"):
+            self.fetch(ftplib.error_perm("550 Failed to open file."), b"<xml/>")
+        self.assertEqual(FakeFTP.connections, 1)
+        with self.assertRaisesRegex(bom.BomError, "was empty"):
+            self.fetch(b"")
+        with mock.patch.object(bom, "MAX_BYTES", 5000):
+            with self.assertRaisesRegex(bom.BomError, "larger than"):
+                self.fetch(b"x" * 6000)
