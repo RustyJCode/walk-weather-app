@@ -1,0 +1,122 @@
+"""The walk schedule: which BoM forecast place to use on which day.
+
+It comes from a CSV file: a Google Sheet's "Publish to web" CSV link, or a
+local file. Columns (first row, any order, names matched loosely):
+
+    Date | State | BoM forecast place | Notes
+
+Dates may be 2027-01-10 or 10/01/2027 (day first, as Australian sheets show).
+"""
+import csv
+import io
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import date, datetime
+
+TIMEOUT = 30
+MAX_BYTES = 1_000_000
+DATE_FORMATS = ("%Y-%m-%d", "%d/%m/%Y", "%d/%m/%y", "%d-%m-%Y", "%d.%m.%Y")
+
+
+class ScheduleError(Exception):
+    """The schedule could not be read at all."""
+
+
+@dataclass
+class Walk:
+    day: date
+    state: str
+    place: str
+    notes: str
+    row: int  # row number in the sheet, for messages
+
+
+def read_source(source):
+    """Text of the schedule CSV, from a URL or a file path."""
+    if source.startswith(("https://", "http://")):
+        req = urllib.request.Request(source, headers={"User-Agent": "walkwx"})
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                data = resp.read(MAX_BYTES + 1)
+        except (urllib.error.URLError, OSError) as e:
+            raise ScheduleError(f"cannot download the schedule: {e}") from None
+        if len(data) > MAX_BYTES:
+            raise ScheduleError("the schedule is larger than 1 MB; is the link right?")
+    else:
+        try:
+            with open(source, "rb") as f:
+                data = f.read(MAX_BYTES + 1)
+        except OSError as e:
+            raise ScheduleError(f"cannot read the schedule: {e}") from None
+    text = data.decode("utf-8-sig", errors="replace")
+    if text.lstrip().lower().startswith(("<!doctype html", "<html")):
+        raise ScheduleError("the schedule link returned a web page, not CSV. "
+                            "Use File > Share > Publish to web > CSV in Google Sheets.")
+    return text
+
+
+def _column(header):
+    h = header.strip().lower()
+    if "date" in h:
+        return "date"
+    if "state" in h:
+        return "state"
+    if "place" in h or "location" in h or "town" in h:
+        return "place"
+    if "note" in h or "walk" in h:
+        return "notes"
+    return None
+
+
+def parse_date(text):
+    text = text.strip()
+    for fmt in DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def parse(text, known_states):
+    """Return ({date: Walk}, [problem, ...]). Problems don't stop the rest."""
+    rows = list(csv.reader(io.StringIO(text)))
+    if not rows:
+        raise ScheduleError("the schedule is empty")
+    columns = {}
+    for i, header in enumerate(rows[0]):
+        name = _column(header)
+        if name and name not in columns:
+            columns[name] = i
+    missing = [c for c in ("date", "state", "place") if c not in columns]
+    if missing:
+        raise ScheduleError("the schedule's first row needs columns for: " + ", ".join(missing)
+                            + f" (found: {', '.join(rows[0]) or 'nothing'})")
+
+    def cell(row, name):
+        i = columns.get(name)
+        return row[i].strip() if i is not None and i < len(row) else ""
+
+    walks, problems = {}, []
+    for n, row in enumerate(rows[1:], start=2):
+        if not any(c.strip() for c in row):
+            continue
+        raw_date, state, place = cell(row, "date"), cell(row, "state").upper(), cell(row, "place")
+        day = parse_date(raw_date)
+        if day is None:
+            problems.append(f"row {n}: cannot read the date {raw_date!r}")
+            continue
+        if state not in known_states:
+            problems.append(f"row {n} ({day}): state {state!r} is not one of "
+                            + ", ".join(sorted(known_states)))
+            continue
+        if not place:
+            problems.append(f"row {n} ({day}): no BoM forecast place")
+            continue
+        if day in walks:
+            problems.append(f"row {n}: {day} is already on row {walks[day].row}; "
+                            "only the first is used")
+            continue
+        walks[day] = Walk(day, state, place, cell(row, "notes"), n)
+    return walks, problems

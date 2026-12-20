@@ -1,0 +1,647 @@
+"""Tests for walkwx. Standard library only, no network: BoM, the sheet, the
+clock and ClickSend are all replaced with stand-ins.
+
+Run from the project folder:  python3 -m unittest -v
+"""
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from walkwx import bom, cli, config, messages, schedule, sms  # noqa: E402
+
+TZ = ZoneInfo("Australia/Hobart")
+D1 = date(2027, 1, 10)   # a Sunday
+D2 = date(2027, 1, 11)
+
+
+# --------------------------------------------------------------------------
+# Building stand-in BoM files
+# --------------------------------------------------------------------------
+
+def forecast_xml(issued, places):
+    """places: [(name, aac, district, {date: {precis, min, max, rain, amount}})]"""
+    areas = []
+    for name, aac, district, periods in places:
+        fps = []
+        for i, (d, p) in enumerate(sorted(periods.items())):
+            parts = []
+            if p.get("min"):
+                parts.append(f'<element type="air_temperature_minimum" units="Celsius">{p["min"]}</element>')
+            if p.get("max"):
+                parts.append(f'<element type="air_temperature_maximum" units="Celsius">{p["max"]}</element>')
+            if p.get("amount"):
+                parts.append(f'<element type="precipitation_range">{p["amount"]}</element>')
+            if p.get("precis"):
+                parts.append(f'<text type="precis">{p["precis"]}</text>')
+            if p.get("rain"):
+                parts.append(f'<text type="probability_of_precipitation">{p["rain"]}</text>')
+            fps.append(f'<forecast-period index="{i}" start-time-local="{d}T00:00:00+11:00">'
+                       + "".join(parts) + "</forecast-period>")
+        areas.append(f'<area aac="{aac}" description="{name}" type="location" '
+                     f'parent-aac="{district}">' + "".join(fps) + "</area>")
+    return ('<?xml version="1.0" encoding="UTF-8"?><product><amoc><identifier>IDT16710</identifier>'
+            f'<issue-time-local tz="EDT">{issued}</issue-time-local></amoc><forecast>'
+            '<area aac="TAS_FA001" description="Tasmania" type="region"/>'
+            + "".join(areas) + "</forecast></product>").encode()
+
+
+def tas_forecast(issued="2027-01-10T16:16:00+11:00", precis="Showers.", d1=D1, d2=D2):
+    return forecast_xml(issued, [
+        ("Cradle Mountain", "TAS_PT100", "TAS_PW003", {
+            d1: {"precis": precis, "max": "14", "rain": "80%"},
+            d2: {"precis": precis, "min": "6", "max": "14", "rain": "80%", "amount": "2 to 5 mm"},
+        }),
+        ("Hobart", "TAS_PT200", "TAS_PW009", {
+            d1: {"precis": "Sunny.", "max": "25"}, d2: {"precis": "Sunny.", "min": "12", "max": "26"},
+        }),
+    ])
+
+
+def amoc_xml(ident, issued, hazards, expiry="2027-01-20T00:00:00Z", product_type="W"):
+    """hazards: [(index, type, severity, urgency, phase, headline, [(aac, phase)])]"""
+    hz = []
+    for index, htype, severity, urgency, phase, headline, areas in hazards:
+        area_xml = "".join(f'<area type="public-district" description="x" aac="{a}" phase="{p}"/>'
+                           for a, p in areas)
+        hz.append(f'<hazard index="{index}" type="{htype}" severity="{severity}" '
+                  f'urgency="{urgency}" phase="{phase}"><area-list>{area_xml}</area-list>'
+                  f'<headline>{headline}</headline></hazard>')
+    return ('<?xml version="1.0" encoding="UTF-8"?><amoc>'
+            f'<identifier>{ident}</identifier><issue-time-local tz="EDT">{issued}</issue-time-local>'
+            f'<expiry-time>{expiry}</expiry-time><product-type>{product_type}</product-type>'
+            + "".join(hz) + "</amoc>").encode()
+
+
+HEAT = "Severe Heatwave Warning for the Central Plateau District."
+STORM = "Severe Thunderstorm Warning for damaging winds for people in the Central Plateau District."
+
+SCHEDULE_CSV = (
+    "Date,State,BoM forecast place,Walk / notes\n"
+    "10/01/2027,TAS,Cradle Mountain,Dove Lake circuit\n"
+    "2027-01-11,tas,cradle mountain,Marions Lookout\n"
+)
+
+
+class FakeBom:
+    def __init__(self, files):
+        self.files = files
+        self.fetched = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def fetch(self, name):
+        self.fetched.append(name)
+        if name not in self.files:
+            raise bom.BomError(f"cannot download {name}: 550")
+        return self.files[name]
+
+    def list_names(self):
+        return sorted(self.files)
+
+
+class FakeRuntime(cli.Runtime):
+    def __init__(self, cfg, now, files, schedule_csv=SCHEDULE_CSV, dry_run=False):
+        super().__init__(cfg, dry_run=dry_run)
+        self.clock = now
+        self.files = dict(files)
+        self.schedule_csv = schedule_csv
+        self.sent = []          # (text, [names])
+        self.fail_for = []      # names the fake ClickSend fails for
+        self.boms = []
+
+    def now(self):
+        return self.clock
+
+    def bom(self):
+        b = FakeBom(self.files)
+        self.boms.append(b)
+        return b
+
+    def schedule_text(self):
+        return self.schedule_csv
+
+    def send(self, text, people):
+        names = [p["name"] for p in people]
+        self.sent.append((text, names))
+        return [n for n in names if n in self.fail_for]
+
+
+CONFIG_TOML = """
+timezone = "Australia/Hobart"
+schedule = "schedule.csv"
+state_dir = "{state}"
+[clicksend]
+username = "u"
+api_key = "k"
+[people]
+admin = {{ name = "Admin", number = "0491 570 159" }}
+group = [ {{ name = "Ann", number = "+61491570157" }}, {{ name = "Bob", number = "+61491570158" }} ]
+"""
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        path = self.dir / "config.toml"
+        path.write_text(CONFIG_TOML.format(state=self.dir / "state"))
+        os.chmod(path, 0o600)
+        self.cfg = config.load(path)
+        self.out = io.StringIO()
+        self._redirects = [redirect_stdout(self.out), redirect_stderr(self.out)]
+        for r in self._redirects:
+            r.__enter__()
+
+    def tearDown(self):
+        for r in reversed(self._redirects):
+            r.__exit__(None, None, None)
+        self.tmp.cleanup()
+
+    def rt(self, now, files, **kw):
+        return FakeRuntime(self.cfg, now, files, **kw)
+
+
+def at(d, hh, mm=0):
+    return datetime(d.year, d.month, d.day, hh, mm, tzinfo=TZ)
+
+
+# --------------------------------------------------------------------------
+# Parsing
+# --------------------------------------------------------------------------
+
+class ParsingTests(unittest.TestCase):
+    def test_forecast_places_periods_and_lookup(self):
+        fc = bom.parse_forecast(tas_forecast(), "IDT16710")
+        self.assertEqual(fc.issued, datetime(2027, 1, 10, 16, 16, tzinfo=TZ))
+        p = fc.place("  cradle MOUNTAIN ")
+        self.assertEqual((p.aac, p.district), ("TAS_PT100", "TAS_PW003"))
+        self.assertEqual(p.periods[D2].rain_amount, "2 to 5 mm")
+        self.assertIsNone(p.periods[D1].min_t)
+        self.assertIsNone(fc.place("Atlantis"))
+
+    def test_forecast_without_places_is_an_error(self):
+        with self.assertRaises(bom.BomError):
+            bom.parse_forecast(forecast_xml("2027-01-10T04:00:00+11:00", []))
+        with self.assertRaises(bom.BomError):
+            bom.parse_forecast(b"<not xml")
+
+    def test_amoc_warning(self):
+        w = bom.parse_amoc(amoc_xml("IDT21013", "2027-01-10T15:00:00+11:00", [
+            ("1", "SWW", "SEV", "Future", "NEW", HEAT, [("TAS_PW003", "NEW"), ("TAS_PW004", "REN")]),
+        ]))
+        self.assertEqual(w.product_type, "W")
+        self.assertEqual(w.expires, datetime(2027, 1, 20, tzinfo=ZoneInfo("UTC")))
+        self.assertEqual(w.hazards[0].districts, {"TAS_PW003": "NEW", "TAS_PW004": "REN"})
+        self.assertEqual(w.hazards[0].headline, HEAT)
+
+    def test_shared_district_list_is_narrowed_by_headline(self):
+        # As BoM sent it on 2026-12-20: two hazards, same district list.
+        areas = "".join(f'<area type="public-district" description="{d}" aac="TAS_PW00{i}" phase="REN"/>'
+                        for i, d in enumerate(["Furneaux Islands", "North East", "East Coast",
+                                               "Western", "Lower Western"], 1))
+        hz = ('<hazard index="{i}" type="SWW" severity="{s}" urgency="Future" phase="REN">'
+              '<area-list>' + areas + '</area-list><headline>{h}</headline></hazard>')
+        data = ('<amoc><identifier>IDT21013</identifier><issue-time-local>2027-01-10T15:00:00+11:00'
+                '</issue-time-local><product-type>W</product-type>'
+                + hz.format(i=1, s="EXT", h="Extreme Heatwave Warning for the Furneaux Islands, "
+                                             "North East and East Coast Districts.")
+                + hz.format(i=2, s="SEV", h="Severe Heatwave Warning for the Lower Western District.")
+                + hz.format(i=3, s="SEV", h="Severe Thunderstorm Warning for people in parts of the state.")
+                + "</amoc>").encode()
+        w = bom.parse_amoc(data)
+        self.assertEqual(sorted(w.hazards[0].districts), ["TAS_PW001", "TAS_PW002", "TAS_PW003"])
+        self.assertEqual(sorted(w.hazards[1].districts), ["TAS_PW005"])   # not plain "Western"
+        self.assertEqual(len(w.hazards[2].districts), 5)                   # names none: keep all
+
+    def test_amoc_non_warning_and_marine_areas(self):
+        self.assertEqual(bom.parse_amoc(amoc_xml("IDT16710", "2027-01-10T04:00:00+11:00", [],
+                                                 product_type="F")).product_type, "F")
+        marine = amoc_xml("IDT20100", "2027-01-10T22:00:00+11:00", [])
+        marine = marine.replace(b"</amoc>", b'<hazard index="1" phase="NEW"><area-list>'
+                                b'<area type="coast" aac="TAS_MW006" phase="NEW"/></area-list>'
+                                b"<headline>Wind Warning</headline></hazard></amoc>")
+        self.assertEqual(bom.parse_amoc(marine).hazards[0].districts, {})
+
+    def test_amoc_names(self):
+        names = ["IDT21013.amoc.xml", "IDT21013.xml", "IDN11060.amoc.xml", "IDS10044.amoc.xml",
+                 "IDQ11295.amoc.xml", "IDT2101.amoc.xml", "IDT16710.amoc.xml"]
+        self.assertEqual(bom.amoc_names(names, {"TAS", "NSW"}),
+                         ["IDN11060.amoc.xml", "IDT16710.amoc.xml", "IDT21013.amoc.xml"])
+        self.assertEqual(bom.amoc_names(names, set()), [])
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_parse_good_and_bad_rows(self):
+        text = ("Notes,DATE,State,Place\n"
+                "Dove Lake,10/01/2027,TAS,Cradle Mountain\n"
+                ",,,\n"
+                "x,2027-01-11,QLD,Brisbane\n"
+                "x,31/02/2027,TAS,Hobart\n"
+                "x,2027-01-12,NSW,\n"
+                "dup,2027-01-10,TAS,Hobart\n"
+                "ok,13/01/27,nsw,Katoomba\n")
+        walks, problems = schedule.parse(text, {"NSW", "TAS"})
+        self.assertEqual(sorted(walks), [D1, date(2027, 1, 13)])
+        self.assertEqual((walks[D1].place, walks[D1].notes, walks[D1].row),
+                         ("Cradle Mountain", "Dove Lake", 2))
+        self.assertEqual(walks[date(2027, 1, 13)].state, "NSW")
+        self.assertEqual(len(problems), 4, problems)
+        self.assertTrue(any("QLD" in p for p in problems))
+        self.assertTrue(any("31/02/2027" in p for p in problems))
+        self.assertTrue(any("already on row 2" in p for p in problems))
+
+    def test_missing_columns(self):
+        with self.assertRaises(schedule.ScheduleError):
+            schedule.parse("Date,Where\n2027-01-10,Hobart\n", {"TAS"})
+        with self.assertRaises(schedule.ScheduleError):
+            schedule.parse("", {"TAS"})
+
+    def test_web_page_instead_of_csv(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as f:
+            f.write("<!DOCTYPE html><html>sign in</html>")
+        try:
+            with self.assertRaisesRegex(schedule.ScheduleError, "Publish to web"):
+                schedule.read_source(f.name)
+        finally:
+            os.unlink(f.name)
+
+
+class MessageTests(unittest.TestCase):
+    def setUp(self):
+        self.fc = bom.parse_forecast(tas_forecast(), "IDT16710")
+        self.place = self.fc.place("Cradle Mountain")
+
+    def walk(self, day=D2):
+        return schedule.Walk(day, "TAS", "Cradle Mountain", "", 2)
+
+    def test_forecast_sms_layout(self):
+        text = messages.forecast_sms(self.walk(), self.place, self.fc.issued, TZ, [])
+        self.assertEqual(text, "Mon 11 Jan Cradle Mountain (BoM Sun 4:16pm): Showers. 6-14C. "
+                               "Rain 80%, 2 to 5 mm. Warnings: none.")
+        text = messages.forecast_sms(self.walk(D1), self.place, self.fc.issued, TZ,
+                                     ["Severe Heatwave Warning", "Severe Heatwave Warning"])
+        self.assertTrue(text.endswith("Max 14C. Rain 80%. WARNING: Severe Heatwave Warning."), text)
+
+    def test_forecast_sms_always_one_sms(self):
+        long = "Cloudy with showers, " * 20 + "snow above 900 metres°."
+        fc = bom.parse_forecast(tas_forecast(precis=long), "IDT16710")
+        names = ["Severe Weather Warning", "Severe Heatwave Warning", "Flood Watch", "Bushfire Watch"]
+        for warns in ([], names):
+            text = messages.forecast_sms(self.walk(), fc.place("Cradle Mountain"), fc.issued, TZ, warns)
+            self.assertLessEqual(messages.length(text), 160, text)
+            self.assertEqual(messages.parts(text), 1)
+            self.assertIn("6-14C", text)
+            self.assertNotIn("°", text)
+        self.assertIn("4 BoM warnings in force!", text)
+
+    def test_no_forecast_for_day(self):
+        text = messages.forecast_sms(self.walk(date(2027, 2, 1)), self.place, self.fc.issued, TZ, [])
+        self.assertIn("No BoM forecast for this day yet.", text)
+
+    def test_gsm(self):
+        self.assertEqual(messages.to_gsm("It’s 30°C – “hot” 🔥"), "It's 30C - \"hot\" ?")
+        self.assertEqual(messages.length("a€"), 3)
+        self.assertEqual(messages.parts("x" * 160), 1)
+        self.assertEqual(messages.parts("x" * 161), 2)
+        self.assertEqual(messages.parts("x" * 307), 3)
+
+    def test_warning_sms_is_at_most_three_parts(self):
+        hz = bom.Hazard("1", "SWW", "SEV", "Immediate", "NEW", "Severe Thunderstorm " * 40, {})
+        text = messages.warning_sms("NEW", hz, self.fc.issued, TZ, [self.walk()])
+        self.assertLessEqual(messages.parts(text), 3)
+        self.assertTrue(text.startswith("BoM WARNING (Sun 4:16pm): "))
+        self.assertEqual(messages.short_warning_name(HEAT), "Severe Heatwave Warning")
+
+
+class ConfigTests(unittest.TestCase):
+    def write(self, text, mode=0o600):
+        d = tempfile.mkdtemp()
+        p = Path(d) / "c.toml"
+        p.write_text(text)
+        os.chmod(p, mode)
+        return p
+
+    def test_numbers_normalised_and_permissions_noted(self):
+        p = self.write(CONFIG_TOML.format(state="/tmp/x"), mode=0o644)
+        cfg = config.load(p)
+        self.assertEqual(cfg.admin["number"], "+61491570159")
+        self.assertTrue(any("chmod 600" in n for n in cfg.warnings))
+
+    def test_bad_values(self):
+        for bad in ('number = "12345"', 'number = "+61491570157"'):
+            text = CONFIG_TOML.format(state="/tmp/x").replace('number = "+61491570158"', bad)
+            with self.assertRaises(config.ConfigError):
+                config.load(self.write(text))
+        with self.assertRaises(config.ConfigError):
+            config.load(self.write('schedule = "x"\n[people]\n'))
+        with self.assertRaises(config.ConfigError):
+            config.load("/nonexistent/walkwx.toml")
+
+
+# --------------------------------------------------------------------------
+# Forecast jobs
+# --------------------------------------------------------------------------
+
+class ForecastJobTests(Base):
+    def evening_files(self, issued):
+        return {"IDT16710.xml": tas_forecast(issued=issued),
+                "IDT21013.amoc.xml": amoc_xml("IDT21013", "2027-01-10T15:00:00+11:00", [
+                    ("1", "SWW", "SEV", "Future", "NEW", HEAT, [("TAS_PW003", "NEW")])]),
+                "IDT16710.amoc.xml": amoc_xml("IDT16710", "2027-01-10T04:00:00+11:00", [],
+                                              product_type="F")}
+
+    def tick(self, rt, when):
+        """One cron run of `walkwx run` at local time `when`."""
+        rt.clock = when
+        rt.walks = None
+        return cli.run_all(rt)
+
+    def test_run_sends_evening_text_once_after_afternoon_issue(self):
+        rt = self.rt(at(D1, 16, 0), self.evening_files("2027-01-10T04:15:00+11:00"))
+        for minute in (0, 10, 20):                      # before evening_at (16:30)
+            self.tick(rt, at(D1, 16, minute))
+        forecasts = [t for t, _ in rt.sent if not t.startswith("BoM WARNING")]
+        self.assertEqual(forecasts, [])
+        self.tick(rt, at(D1, 16, 30))                   # due, but BoM hasn't updated
+        self.assertEqual([t for t, _ in rt.sent if not t.startswith("BoM WARNING")], [])
+        rt.files["IDT16710.xml"] = tas_forecast(issued="2027-01-10T16:36:00+11:00")
+        self.assertEqual(self.tick(rt, at(D1, 16, 40)), 0)
+        forecasts = [(t, n) for t, n in rt.sent if not t.startswith("BoM WARNING")]
+        self.assertEqual(len(forecasts), 1)
+        text, names = forecasts[0]
+        self.assertEqual(names, ["Ann", "Bob"])
+        self.assertEqual(text, "Mon 11 Jan Cradle Mountain (BoM Sun 4:36pm): Showers. 6-14C. "
+                               "Rain 80%, 2 to 5 mm. WARNING: Severe Heatwave Warning.")
+        warnings = [t for t, _ in rt.sent if t.startswith("BoM WARNING")]
+        self.assertEqual(len(warnings), 1)              # the heatwave, once
+        for minute in (50, 60, 70):                     # later runs: nothing again
+            self.tick(rt, at(D1, 16, 0) + timedelta(minutes=minute))
+        self.tick(rt, at(D2, 6, 0) - timedelta(minutes=10))
+        self.assertEqual(len(rt.sent), 2)
+
+    def test_run_sends_latest_at_deadline_if_no_fresh_issue(self):
+        rt = self.rt(at(D1, 16, 30), self.evening_files("2027-01-10T04:15:00+11:00"))
+        for minute in range(30, 120, 10):
+            self.tick(rt, at(D1, 16, 0) + timedelta(minutes=minute))
+        self.assertEqual([t for t, _ in rt.sent if not t.startswith("BoM WARNING")], [])
+        self.tick(rt, at(D1, 18, 0))
+        texts = [t for t, _ in rt.sent if not t.startswith("BoM WARNING")]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("(BoM Sun 4:15am): Showers.", texts[0])
+        self.assertIn("no newer issue arrived", self.out.getvalue())
+
+    def test_run_morning_text_and_missed_window(self):
+        files = {"IDT16710.xml": tas_forecast(issued="2027-01-10T04:15:00+11:00")}
+        rt = self.rt(at(D1, 5, 50), files)
+        self.tick(rt, at(D1, 5, 50))
+        self.assertEqual(rt.sent, [])
+        self.tick(rt, at(D1, 6, 0))
+        self.assertEqual(len(rt.sent), 1)
+        self.assertTrue(rt.sent[0][0].startswith("Sun 10 Jan Cradle Mountain (BoM Sun 4:15am)"))
+        # Computer off all morning: no stale "today" text later in the day.
+        rt2 = self.rt(at(D2, 9, 0), {"IDT16710.xml": tas_forecast(issued="2027-01-11T04:15:00+11:00")})
+        self.tick(rt2, at(D2, 9, 0))
+        self.assertEqual(rt2.sent, [])
+
+    def test_manual_morning_sends_now_and_dry_run_records_nothing(self):
+        files = {"IDT16710.xml": tas_forecast(issued="2027-01-09T21:50:00+11:00")}
+        rt = self.rt(at(D1, 2, 0), files, dry_run=True)
+        cli.forecast_job(rt, "morning")
+        cli.forecast_job(rt, "morning")
+        self.assertEqual(len(rt.sent), 2)
+        self.assertTrue(rt.sent[0][0].startswith("Sun 10 Jan Cradle Mountain (BoM Sat 9:50pm)"))
+        self.assertFalse((self.cfg.state_dir / "forecasts.json").exists())
+
+    def test_schedule_failure_alerts_once(self):
+        rt = self.rt(at(D1, 10, 0), {}, schedule_csv="")
+        self.assertEqual(self.tick(rt, at(D1, 10, 0)), 1)
+        self.tick(rt, at(D1, 10, 10))
+        self.assertEqual(len(rt.sent), 1)
+        self.assertEqual(rt.sent[0][1], ["Admin"])
+        self.assertIn("walkwx schedule problem: the schedule is empty", rt.sent[0][0])
+
+    def test_no_walk_no_text(self):
+        rt = self.rt(at(D2, 16, 30), {"IDT16710.xml": tas_forecast()})
+        self.assertEqual(cli.forecast_job(rt, "evening"), 0)
+        self.assertEqual(rt.sent, [])
+
+    def test_unknown_place_alerts_admin_once_per_six_hours(self):
+        csv_text = "Date,State,Place\n2027-01-11,TAS,Cradel Mountain\n"
+        rt = self.rt(at(D1, 9, 0), {"IDT16710.xml": tas_forecast()}, schedule_csv=csv_text)
+        self.assertEqual(cli.run_job(rt, "evening forecast", lambda: cli.forecast_job(rt, "evening")), 1)
+        self.assertEqual(len(rt.sent), 1)
+        text, names = rt.sent[0]
+        self.assertEqual(names, ["Admin"])
+        self.assertIn("walkwx evening forecast problem: 'Cradel Mountain' is not a BoM", text)
+        rt.clock += timedelta(hours=1)
+        cli.run_job(rt, "evening forecast", lambda: cli.forecast_job(rt, "evening"))
+        self.assertEqual(len(rt.sent), 1)
+        rt.clock += timedelta(hours=6)
+        cli.run_job(rt, "evening forecast", lambda: cli.forecast_job(rt, "evening"))
+        self.assertEqual(len(rt.sent), 2)
+
+    def test_partial_failure_alerts_admin(self):
+        files = {"IDT16710.xml": tas_forecast()}
+        rt = self.rt(at(D1, 16, 30), files)
+        rt.fail_for = ["Bob"]
+        cli.run_job(rt, "evening forecast", lambda: cli.forecast_job(rt, "evening"))
+        self.assertEqual([n for _, n in rt.sent], [["Ann", "Bob"], ["Admin"]])
+        self.assertIn("not delivered to Bob", rt.sent[1][0])
+
+    def test_no_failure_alert_in_quiet_hours(self):
+        rt = self.rt(at(D1, 23, 0), {}, schedule_csv="nonsense")
+        cli.run_job(rt, "warnings", lambda: cli.warnings_job(rt))
+        self.assertEqual(rt.sent, [])
+
+
+# --------------------------------------------------------------------------
+# Warnings job
+# --------------------------------------------------------------------------
+
+class WarningsJobTests(Base):
+    def files(self, *amocs):
+        f = {"IDT16710.xml": tas_forecast(),
+             "IDT16710.amoc.xml": amoc_xml("IDT16710", "2027-01-10T04:00:00+11:00", [],
+                                           product_type="F")}
+        for a in amocs:
+            f[a[0]] = a[1]
+        return f
+
+    def heat(self, issued, phase, severity="SEV", district="TAS_PW003", headline=HEAT):
+        return ("IDT21013.amoc.xml", amoc_xml("IDT21013", issued, [
+            ("1", "SWW", severity, "Future", phase, headline, [(district, phase)])]))
+
+    def test_new_renewed_upgraded_cancelled(self):
+        rt = self.rt(at(D1, 10, 0), self.files(self.heat("2027-01-10T09:00:00+11:00", "NEW")))
+        cli.warnings_job(rt)
+        self.assertEqual(len(rt.sent), 1)
+        self.assertTrue(rt.sent[0][0].startswith("BoM WARNING (Sun 9:00am): Severe Heatwave"))
+        self.assertIn("Affects: Sun 10 Jan Cradle Mountain, Mon 11 Jan cradle mountain.", rt.sent[0][0])
+
+        cli.warnings_job(rt)                                   # same issue: nothing
+        rt.files.update([self.heat("2027-01-10T15:00:00+11:00", "REN")])
+        cli.warnings_job(rt)                                   # renewal: nothing
+        self.assertEqual(len(rt.sent), 1)
+
+        rt.files.update([self.heat("2027-01-10T17:00:00+11:00", "UPG", severity="EXT",
+                                   headline="Extreme Heatwave Warning for the Central Plateau.")])
+        cli.warnings_job(rt)
+        self.assertTrue(rt.sent[1][0].startswith("BoM warning UPDATED (Sun 5:00pm): Extreme"))
+
+        rt.clock = at(D1, 19, 0)
+        rt.files.update([self.heat("2027-01-10T18:30:00+11:00", "CAN", severity="CAN",
+                                   headline="Cancellation of Heatwave Warning.")])
+        cli.warnings_job(rt)
+        cli.warnings_job(rt)
+        self.assertEqual(len(rt.sent), 3)
+        self.assertTrue(rt.sent[2][0].startswith("BoM warning cancelled"))
+
+    def test_reused_id_after_expiry_is_new_and_upgrade_marker_sent_once(self):
+        first = ("IDT21013.amoc.xml", amoc_xml("IDT21013", "2027-01-10T09:00:00+11:00", [
+            ("1", "SWW", "SEV", "Future", "NEW", HEAT, [("TAS_PW003", "NEW")])],
+            expiry="2027-01-10T08:00:00Z"))                 # expires 7pm the same day
+        rt = self.rt(at(D1, 10, 0), self.files(first))
+        cli.warnings_job(rt)
+        rt.clock = at(D1, 20, 0)
+        rt.files.pop("IDT21013.amoc.xml")                  # expired and gone; no cancellation
+        cli.warnings_job(rt)
+        # The next morning BoM uses the same ID for a new heatwave.
+        rt.clock = at(D2, 7, 0)
+        rt.files.update([self.heat("2027-01-11T06:30:00+11:00", "NEW")])
+        cli.warnings_job(rt)
+        self.assertEqual(len(rt.sent), 2)
+        self.assertTrue(rt.sent[1][0].startswith("BoM WARNING (Mon 6:30am)"), rt.sent[1][0])
+        # An upgrade, then a reissue that still says UPG: one UPDATED text only.
+        rt.files.update([self.heat("2027-01-11T09:00:00+11:00", "UPG")])
+        cli.warnings_job(rt)
+        rt.files.update([self.heat("2027-01-11T12:00:00+11:00", "UPG")])
+        cli.warnings_job(rt)
+        rt.files.update([self.heat("2027-01-11T15:00:00+11:00", "REN")])
+        cli.warnings_job(rt)
+        self.assertEqual([t.split(" (")[0] for t, _ in rt.sent],
+                         ["BoM WARNING", "BoM WARNING", "BoM warning UPDATED"])
+
+    def test_other_districts_expired_and_cancelled_unseen_are_ignored(self):
+        rt = self.rt(at(D1, 10, 0), self.files(
+            self.heat("2027-01-10T09:00:00+11:00", "NEW", district="TAS_PW009"),
+            ("IDT21037.amoc.xml", amoc_xml("IDT21037", "2027-01-09T09:00:00+11:00", [
+                ("1", "STW", "SEV", "Immediate", "NEW", STORM, [("TAS_PW003", "NEW")])],
+                expiry="2027-01-09T12:00:00Z")),
+            ("IDT21033.amoc.xml", amoc_xml("IDT21033", "2027-01-10T09:00:00+11:00", [
+                ("1", "SWW", "CAN", "UNK", "CAN", "Cancellation of x.", [("TAS_PW003", "CAN")])]))))
+        cli.warnings_job(rt)
+        self.assertEqual(rt.sent, [])
+
+    def test_quiet_hours_hold_non_urgent_but_send_thunderstorms(self):
+        storm = ("IDT21037.amoc.xml", amoc_xml("IDT21037", "2027-01-10T23:40:00+11:00", [
+            ("1", "STW", "SEV", "Immediate", "NEW", STORM, [("TAS_PW003", "NEW")])]))
+        rt = self.rt(at(D1, 23, 45), self.files(self.heat("2027-01-10T23:00:00+11:00", "NEW"), storm))
+        cli.warnings_job(rt, scheduled=True)
+        rt.clock = at(D2, 2, 0)
+        cli.warnings_job(rt, scheduled=True)
+        self.assertEqual(len(rt.sent), 1)
+        self.assertIn("Severe Thunderstorm", rt.sent[0][0])
+        self.assertEqual(self.out.getvalue().count("holding IDT21013"), 1)
+        rt.clock = at(D2, 6, 0)                                # quiet hours over
+        cli.warnings_job(rt, scheduled=True)
+        self.assertEqual(len(rt.sent), 2)
+        self.assertTrue(rt.sent[1][0].startswith("BoM WARNING (Sun 11:00pm): Severe Heatwave"),
+                        rt.sent[1][0])
+
+    def test_non_warning_products_fetched_once(self):
+        rt = self.rt(at(D1, 10, 0), self.files())
+        cli.warnings_job(rt)
+        cli.warnings_job(rt)
+        fetched = [n for b in rt.boms for n in b.fetched]
+        self.assertEqual(fetched.count("IDT16710.amoc.xml"), 1)
+        self.assertEqual(fetched.count("IDT16710.xml"), 1)    # place districts cached too
+
+    def test_no_walks_no_bom(self):
+        rt = self.rt(at(date(2027, 3, 1), 10, 0), {})
+        self.assertEqual(cli.warnings_job(rt), 0)
+        self.assertEqual(rt.boms, [])
+
+
+class CheckTests(Base):
+    def test_check_reports_misspelt_place_with_suggestion(self):
+        csv_text = ("Date,State,Place,Notes\n2027-01-10,TAS,Cradle Mountain,Dove Lake\n"
+                    "2027-01-13,TAS,Hobarrt,\n")
+        rt = self.rt(at(D1, 9, 0), {"IDT16710.xml": tas_forecast()}, schedule_csv=csv_text)
+        self.assertEqual(cli.check(rt), 1)
+        out = self.out.getvalue()
+        self.assertIn("'Hobarrt' is not a BoM forecast place (row 3). Did you mean: Hobart?", out)
+        self.assertIn("BoM TAS_PT100, district TAS_PW003  Dove Lake", out)
+        self.assertIn("No walk (no texts) on: Mon 11 Jan, Tue 12 Jan", out)
+        self.assertIn("This morning's text would look like this", out)
+        self.assertIn("+614*****157", out)
+        self.assertNotIn("+61491570157", out)
+        self.assertEqual(rt.sent, [])
+
+
+# --------------------------------------------------------------------------
+# ClickSend
+# --------------------------------------------------------------------------
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+
+PEOPLE = [{"name": "Ann", "number": "+61491570157"}, {"name": "Bob", "number": "+61491570158"}]
+
+
+def clicksend_reply(*statuses, code="SUCCESS"):
+    return FakeResponse(json.dumps({"response_code": code, "response_msg": "msg", "data": {
+        "messages": [{"to": "61491570157", "status": s} for s in statuses]}}).encode())
+
+
+class SmsTests(unittest.TestCase):
+    def test_success_and_request_contents(self):
+        with mock.patch("urllib.request.urlopen", return_value=clicksend_reply("SUCCESS", "SUCCESS")) as m:
+            self.assertEqual(sms.send("hi", PEOPLE, "user", "key"), [])
+        req = m.call_args[0][0]
+        self.assertEqual(req.full_url, sms.CLICKSEND_URL)
+        self.assertEqual(req.get_header("Authorization"), "Basic dXNlcjprZXk=")
+        body = json.loads(req.data)
+        self.assertEqual([x["to"] for x in body["messages"]], ["+61491570157", "+61491570158"])
+
+    def test_partial_and_total_failure(self):
+        with mock.patch("urllib.request.urlopen", return_value=clicksend_reply("SUCCESS", "INVALID_RECIPIENT")):
+            self.assertEqual(sms.send("hi", PEOPLE, "u", "k"), ["Bob"])
+        with mock.patch("urllib.request.urlopen", return_value=clicksend_reply("X", "Y")):
+            with self.assertRaises(sms.SmsError):
+                sms.send("hi", PEOPLE, "u", "k")
+        with mock.patch("urllib.request.urlopen", return_value=clicksend_reply(code="INSUFFICIENT_CREDIT")):
+            with self.assertRaisesRegex(sms.SmsError, "refused"):
+                sms.send("hi", PEOPLE, "u", "k")
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("no route")):
+            with self.assertRaisesRegex(sms.SmsError, "cannot reach"):
+                sms.send("hi", PEOPLE, "u", "k")
+
+    def test_dry_run_sends_nothing(self):
+        with mock.patch("urllib.request.urlopen") as m, redirect_stdout(io.StringIO()):
+            self.assertEqual(sms.send("hi", PEOPLE, "", "", dry_run=True), [])
+        m.assert_not_called()
+
+    def test_mask(self):
+        self.assertEqual(sms.mask("+61491570006"), "+614*****006")
+
+
+if __name__ == "__main__":
+    unittest.main()

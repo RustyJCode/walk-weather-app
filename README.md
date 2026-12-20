@@ -1,0 +1,145 @@
+# walkwx
+
+Bureau of Meteorology forecasts and warnings by SMS for a walking group.
+
+You plan the trip in a Google Sheet: one row per day, with the BoM forecast
+place nearest the walk. walkwx then texts everyone in the group:
+
+- **the evening before** each walk, with BoM's afternoon forecast (issued
+  about 4pm);
+- **the morning of** each walk, with BoM's early forecast (issued about
+  4:15am), sent at 6am;
+- **BoM warnings** for the walk's district (today's and tomorrow's walks) as
+  soon as they're new, upgraded or cancelled. Overnight (9pm to 6am) only
+  urgent ones are sent at once: thunderstorms, severe weather, floods, and
+  anything BoM marks Immediate or Expected. The rest wait until 6am.
+
+Each forecast is a single SMS that shows when BoM issued it, so a text that
+arrives late, after you walk back into coverage, is still clear:
+
+```
+Mon 11 Jan Cradle Mountain (BoM Sun 4:36pm): Showers. 6-14C. Rain 80%, 2 to 5 mm. Warnings: none.
+```
+
+SMS needs very little signal (much less than mobile data), and the phone
+network holds messages for a while when a phone is out of range.
+
+If something goes wrong (BoM unreachable, a misspelt place, ClickSend out of
+credit), the admin gets a text saying so: at most one every 6 hours per job,
+and none overnight.
+
+It's plain Python 3.11+ with no extra packages. It runs on any always-on
+Linux machine (a Raspberry Pi is plenty). Forecasts come from BoM's public FTP
+server (`ftp.bom.gov.au`); texts go through [ClickSend](https://www.clicksend.com/).
+New South Wales, Tasmania and South Australia are supported now. Other states
+need their BoM product IDs adding to `walkwx/bom.py`.
+
+**This is not an emergency warning service.** Keep using official apps and
+alerts (Hazards Near Me, TasALERT, the BoM app), and check conditions before
+you go.
+
+## Setting up
+
+0. **Get the code.**
+
+   ```
+   git clone https://github.com/RustyJCode/walk-weather-app.git ~/walkwx
+   cd ~/walkwx
+   ```
+
+1. **The sheet.** Make a Google Sheet with these columns in the first row:
+
+   | Date | State | BoM forecast place | Notes |
+   |---|---|---|---|
+   | 10/01/2027 | TAS | Cradle Mountain | Dove Lake circuit |
+
+   Dates can be `10/01/2027` (day first) or `2027-01-10`. For a drop-down of
+   valid places, run `python3 -m walkwx places NSW TAS > places.csv`, import it
+   into a second tab, and use Data > Data validation on the place column.
+
+   Then choose File > Share > Publish to web, pick the schedule tab and
+   "Comma-separated values (.csv)", and publish. Anyone who has that link can
+   read the sheet, so keep only dates, places and notes in it: phone numbers
+   go in the config file below, never in the sheet.
+
+2. **ClickSend.** Make an account and add some credit. Your username and API
+   key are under Developers > API Credentials.
+
+3. **The config file.**
+
+   ```
+   mkdir -p ~/.config/walkwx
+   cp config.example.toml ~/.config/walkwx/config.toml
+   chmod 600 ~/.config/walkwx/config.toml
+   ```
+
+   Fill in the sheet link, the ClickSend details, the admin and the group.
+   Ask people before adding their number.
+
+4. **Check it.**
+
+   ```
+   python3 -m walkwx check            # config, sheet and places; sends nothing
+   python3 -m walkwx evening --dry-run
+   python3 -m walkwx test-sms         # one real text, to the admin only
+   ```
+
+   `check` lists every walk with the BoM place and district it will use,
+   suggests a fix for a misspelt place, lists days with no walk, and shows what
+   the next texts will look like. Run it again after every change to the sheet,
+   and before you leave.
+
+5. **Schedule it.** Add one line to `crontab -e`:
+
+   ```
+   */10 * * * * cd $HOME/walkwx && python3 -m walkwx run >> $HOME/.local/state/walkwx/log.txt 2>&1
+   ```
+
+   `run` works out what's due in the config's time zone, whatever the
+   computer's own clock is set to.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `check` | Read the config and sheet and check every place against BoM. Sends nothing. |
+| `places [STATE...]` | List BoM forecast places as CSV, for the sheet's drop-down. |
+| `run` | Whatever is due now. Cron runs this every 10 minutes. |
+| `morning`, `evening` | Send today's or tomorrow's walk forecast now. |
+| `warnings` | Send new or changed warnings now. |
+| `test-sms [--group]` | Send a test text to the admin, or to everyone with `--group`. |
+
+`--dry-run` prints what would be sent instead of sending it. Use
+`--config PATH` for a config file somewhere else.
+
+## How warnings are chosen
+
+BoM lists each warning's hazards and the public weather districts they cover,
+and each forecast place belongs to one district. A warning is sent when it
+first covers the district of today's or tomorrow's walk, when it's upgraded
+(or its severity or type changes), and when it's cancelled after being sent.
+Routine reissues that change nothing aren't sent again. Warnings for coastal
+waters (marine) are left out.
+
+## Tests
+
+```
+python3 -m unittest -v
+```
+
+The tests use made-up BoM files, a fake clock and a fake ClickSend, so they
+need no network and send nothing.
+
+## Files
+
+```
+walkwx/bom.py        BoM FTP download and XML parsing
+walkwx/schedule.py   the sheet (CSV)
+walkwx/messages.py   SMS text, kept to GSM-7 and one SMS
+walkwx/sms.py        ClickSend
+walkwx/config.py     config.toml
+walkwx/cli.py        the commands and the rules for when to send
+```
+
+Forecast data © Commonwealth of Australia, Bureau of Meteorology.
+Code: MIT licence (see LICENSE).

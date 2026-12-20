@@ -1,0 +1,49 @@
+# walkwx settings. Copy to ~/.config/walkwx/config.toml, fill in, then:
+#     chmod 600 ~/.config/walkwx/config.toml
+# The real file holds your ClickSend key and people's phone numbers:
+# never commit it (it is in .gitignore).
+
+# NSW and Tasmania keep the same clock, so either works for both.
+timezone = "Australia/Hobart"
+
+# Google Sheet: File > Share > Publish to web > the schedule tab > CSV > Publish,
+# then paste the link here. A local CSV file path works too.
+schedule = "https://docs.google.com/spreadsheets/d/e/XXXXXXXX/pub?gid=0&single=true&output=csv"
+
+# Where walkwx remembers what it has already sent.
+state_dir = "~/.local/state/walkwx"
+
+[clicksend]
+username = ""
+api_key = ""
+
+[people]
+# The example numbers are from the range ACMA reserves for fiction: replace them.
+# Gets failure alerts (and `test-sms`). Not sent forecasts unless also in the group.
+admin = { name = "Me", number = "+61491570156" }
+
+group = [
+  { name = "Me",  number = "+61491570156" },
+  { name = "Sam", number = "+61491570157" },
+]
+
+[times]
+# All times are in the timezone above, whatever the computer's own clock is.
+# `walkwx run` (from cron every 10 minutes) sends the morning text from
+# morning_at, using BoM's early forecast (issued about 4:15am), and the evening
+# text from evening_at, once BoM's afternoon issue (about 4pm) is there. A
+# forecast counts as new if it was issued after *_fresh_after today. If no new
+# issue arrives by the deadline, the latest is sent anyway: the text shows when
+# BoM issued it. Nothing is sent more than an hour after a deadline (for
+# example if the computer was off).
+morning_at = "06:00"
+morning_fresh_after = "03:00"
+morning_deadline = "07:30"
+evening_at = "16:30"
+evening_fresh_after = "15:00"
+evening_deadline = "18:00"
+
+# Between these times only urgent warnings (thunderstorms, severe weather,
+# floods; anything BoM marks Immediate or Expected) are sent. Others wait
+# until the quiet hours end.
+quiet_hours = ["21:00", "06:00"]

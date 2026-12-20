@@ -1,0 +1,7 @@
+# Private: ClickSend key, phone numbers, the sheet link
+config.toml
+*.env
+# Runtime
+__pycache__/
+*.pyc
+state/
