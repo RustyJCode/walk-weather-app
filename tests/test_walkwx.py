@@ -298,6 +298,13 @@ class ScheduleTests(unittest.TestCase):
         with self.assertRaisesRegex(schedule.ScheduleError, "can't tell which column is the place"):
             cols(["Date", "State", "Parking place", "Start place"])
 
+    def test_date_formats(self):
+        for text in ("21/12/2026", "21/12/26", "21-12-2026", "21.12.2026", "21 12 26",
+                     " 21 Dec 2026 ", "21 December 2026", "Mon 21/12/2026", "2026-12-21"):
+            self.assertEqual(schedule.parse_date(text), date(2026, 12, 21), text)
+        for text in ("", "31/02/2027", "12/2026", "21 Foo 2026", "21/12/202", "#VALUE!", "x/y/z"):
+            self.assertIsNone(schedule.parse_date(text), text)
+
     def test_dates_with_nothing_planned_are_rest_days(self):
         text = ("Date,Day,State,BoM forecast place,Walk / notes,Check\n"
                 "10/01/2027,Sun,TAS,Cradle Mountain,Dove Lake,OK\n"

@@ -9,14 +9,17 @@ Dates may be 2027-01-10 or 10/01/2027 (day first, as Australian sheets show).
 """
 import csv
 import io
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 
 TIMEOUT = 30
 MAX_BYTES = 1_000_000
-DATE_FORMATS = ("%Y-%m-%d", "%d/%m/%Y", "%d/%m/%y", "%d-%m-%Y", "%d.%m.%Y")
+MONTHS = {m: i for i, m in enumerate(
+    "jan feb mar apr may jun jul aug sep oct nov dec".split(), start=1)}
+WEEKDAYS = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
 
 
 class ScheduleError(Exception):
@@ -104,13 +107,26 @@ def find_columns(headers):
 
 
 def parse_date(text):
-    text = text.strip()
-    for fmt in DATE_FORMATS:
-        try:
-            return datetime.strptime(text, fmt).date()
-        except ValueError:
-            pass
-    return None
+    """Read a date however the sheet happens to show it, day first:
+    21/12/2026, 21/12/26, 21-12-2026, 21.12.2026, 21 12 26, 21 Dec 2026,
+    Mon 21/12/2026, or 2026-12-21. Returns None if it isn't a real date."""
+    parts = [p for p in re.split(r"[\s/.,-]+", text.strip().lower()) if p]
+    if parts and parts[0][:3] in WEEKDAYS:
+        parts = parts[1:]
+    if len(parts) != 3:
+        return None
+    if len(parts[0]) == 4 and parts[0].isdigit():
+        y, m, d = parts
+    else:
+        d, m, y = parts
+    month = int(m) if m.isdigit() else MONTHS.get(m[:3])
+    if month is None or not d.isdigit() or not y.isdigit() or len(y) not in (2, 4):
+        return None
+    year = int(y) + (2000 if len(y) == 2 else 0)
+    try:
+        return date(year, month, int(d))
+    except ValueError:
+        return None
 
 
 def parse(text, known_states):
