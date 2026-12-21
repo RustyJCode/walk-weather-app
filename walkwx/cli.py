@@ -462,7 +462,7 @@ def test_sms(rt, everyone):
     failed = rt.send("walkwx test message: if you got this, weather texts will reach you.", people)
     if failed:
         raise PartialFailure("test not delivered to " + ", ".join(failed))
-    print("Test sent.")
+    print("Dry run: nothing was sent." if rt.dry_run else "Test sent.")
     return 0
 
 

@@ -782,6 +782,18 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestSmsTests(Base):
+    def test_dry_run_says_nothing_was_sent(self):
+        rt = self.rt(at(D1, 10, 0), {}, dry_run=True)
+        cli.test_sms(rt, everyone=False)
+        self.assertIn("Dry run: nothing was sent.", self.out.getvalue())
+        self.assertNotIn("Test sent.", self.out.getvalue())
+        rt = self.rt(at(D1, 10, 0), {})
+        cli.test_sms(rt, everyone=False)
+        self.assertIn("Test sent.", self.out.getvalue())
+        self.assertEqual(rt.sent[-1][1], ["Admin"])
+
+
 class StateTests(Base):
     def test_prune_skips_unreadable_entries(self):
         now = at(D1, 10, 0)
