@@ -534,6 +534,19 @@ def selftest(online=False):
         except bomlib.BomError as e:
             ok = False
             print(f"BoM: PROBLEM: {e}")
+        # Texts (ClickSend) and the sheet (Google) go over HTTPS. Asking ClickSend
+        # without a key must be refused (401): getting any answer proves the
+        # secure connection works.
+        import urllib.error
+        import urllib.request
+        try:
+            urllib.request.urlopen("https://rest.clicksend.com/v3/account", timeout=30)
+            print("HTTPS (ClickSend): OK")
+        except urllib.error.HTTPError as e:
+            print(f"HTTPS (ClickSend): OK (answered {e.code} without a key, as expected)")
+        except (urllib.error.URLError, OSError) as e:
+            ok = False
+            print(f"HTTPS (ClickSend): PROBLEM: {e}")
     print("All OK." if ok else "Something is missing (see above).")
     return 0 if ok else 1
 
