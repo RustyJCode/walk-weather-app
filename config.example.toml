@@ -8,7 +8,8 @@
 timezone = "Australia/Hobart"
 
 # Google Sheet: File > Share > Publish to web > the schedule tab > CSV > Publish,
-# then paste the link here. A local CSV file path works too.
+# then paste the link here. A local CSV file path works too. It can stay empty
+# while you set up (test-sms works without it).
 schedule = "https://docs.google.com/spreadsheets/d/e/XXXXXXXX/pub?gid=0&single=true&output=csv"
 
 # Where walkwx remembers what it has already sent.

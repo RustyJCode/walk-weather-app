@@ -37,6 +37,9 @@ class Walk:
 
 def read_source(source):
     """Text of the schedule CSV, from a URL or a file path."""
+    if not source:
+        raise ScheduleError("there's no schedule yet: add your Google Sheet's published "
+                            "CSV link to the settings")
     if source.startswith(("https://", "http://")):
         req = urllib.request.Request(source, headers={"User-Agent": "walkwx"})
         try:

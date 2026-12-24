@@ -8,11 +8,13 @@ Commands (run `python3 -m walkwx --help`):
   evening    text tomorrow's walk forecast now
   warnings   text new, upgraded or cancelled BoM warnings now
   test-sms   send a test message to the admin (or --group: to everyone)
+  setup      open the setup window (what double-clicking walkwx.exe does)
+  autorun    on Windows: turn automatic runs (every 10 minutes) on or off
+  selftest   check this computer has what walkwx needs
 """
 import argparse
 import csv
 import difflib
-import fcntl
 import json
 import os
 import re
@@ -21,9 +23,9 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from . import __version__, files, messages, schedule as schedlib, sms
 from . import bom as bomlib
 from . import config as configlib
-from . import messages, schedule as schedlib, sms
 
 URGENT_WORDS = re.compile(
     r"thunderstorm|severe weather|flash flood|flood warning|tsunami|emergency|bushfire", re.I)
@@ -32,6 +34,7 @@ ALERT_GAP = timedelta(hours=6)       # at most one failure alert per job per 6 h
 # next run, so it's only reported once it has lasted this long (3 runs).
 ALERT_AFTER = timedelta(minutes=25)
 KEEP_STATE = timedelta(days=21)
+LAST_RUN = "last-run.json"           # when `run` last ran, and whether all went well
 
 
 class JobError(Exception):
@@ -75,10 +78,9 @@ def state(rt, name):
     folder = rt.cfg.state_dir
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = folder / f"{name}.json"
-    with open(folder / f"{name}.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with files.locked(folder / f"{name}.lock"):
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("not a JSON object")
         except FileNotFoundError:
@@ -100,20 +102,7 @@ def state(rt, name):
                 save_json(path, data)
 
 
-def save_json(path, data):
-    """Write the whole file to disk before swapping it in, so a crash or power
-    cut leaves either the old file or the new one, never half of one."""
-    tmp = path.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(json.dumps(data, indent=1, sort_keys=True))
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)                  # and the rename itself
-    finally:
-        os.close(fd)
+save_json = files.save_json
 
 
 def prune(entries, now):
@@ -467,18 +456,104 @@ def test_sms(rt, everyone):
 
 
 def run_all(rt):
-    """Everything that is due now. Cron runs this every 10 minutes."""
-    # Read the sheet once; if that fails, report it once (not once per job).
-    def read_schedule():
-        load_walks(rt)
-        return 0
-    if run_job(rt, "schedule", read_schedule) != 0:
+    """Everything that is due now. Cron (or Windows Task Scheduler) runs this
+    every 10 minutes."""
+    rc = 1
+    try:
+        # Read the sheet once; if that fails, report it once (not once per job).
+        def read_schedule():
+            load_walks(rt)
+            return 0
+        if run_job(rt, "schedule", read_schedule) != 0:
+            return rc
+        rc = 0
+        rc |= run_job(rt, "morning forecast", lambda: forecast_job(rt, "morning", scheduled=True))
+        rc |= run_job(rt, "evening forecast", lambda: forecast_job(rt, "evening", scheduled=True))
+        rc |= run_job(rt, "warnings", lambda: warnings_job(rt, scheduled=True))
+        return rc
+    finally:
+        record_run(rt, rc)
+
+
+def record_run(rt, rc):
+    """Note when `run` last ran and whether it went well (the setup window shows it)."""
+    if rt.dry_run:
+        return
+    try:
+        rt.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        save_json(rt.cfg.state_dir / LAST_RUN,
+                  {"at": rt.now().isoformat(), "ok": rc == 0, "version": __version__})
+    except OSError as e:
+        print(f"could not note this run: {e}", file=sys.stderr)
+
+
+def read_last_run(folder):
+    """(when, ok) of the last `run`, or None if it hasn't run (or can't be read)."""
+    try:
+        data = json.loads((folder / LAST_RUN).read_text(encoding="utf-8"))
+        return datetime.fromisoformat(data["at"]), bool(data["ok"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def selftest(online=False):
+    """Check this computer has what walkwx needs. Prints a short report."""
+    import platform
+    import ssl
+    ok = True
+    print(f"walkwx {__version__}, Python {platform.python_version()}, {platform.platform()}")
+    missing = []
+    for name in sorted(set(bomlib.STATE_TIMEZONE.values())):
+        try:
+            ZoneInfo(name)
+        except Exception:
+            missing.append(name)
+    if missing:
+        ok = False
+        print(f"Time zones: MISSING {', '.join(missing)}: {configlib.NO_TZ_DATA}")
+    else:
+        print("Time zones: OK")
+    try:
+        ssl.create_default_context()
+        print("Secure connections: OK")
+    except Exception as e:
+        ok = False
+        print(f"Secure connections: PROBLEM: {e}")
+    try:
+        import tkinter
+        print(f"Setup window: available (Tk {tkinter.TkVersion})")
+    except Exception as e:
+        print(f"Setup window: not available ({e})")
+    print(f"Settings file: {configlib.DEFAULT_PATH}")
+    print(f"Memory and log folder: {files.state_dir()}")
+    if online:
+        try:
+            with bomlib.Bom() as b:
+                fc = bomlib.get_forecast(b, "TAS")
+            print(f"BoM: OK ({len(fc.places)} Tasmanian places, issued {fc.issued:%a %d %b %H:%M})")
+        except bomlib.BomError as e:
+            ok = False
+            print(f"BoM: PROBLEM: {e}")
+    print("All OK." if ok else "Something is missing (see above).")
+    return 0 if ok else 1
+
+
+def autorun(action):
+    """Windows: turn the every-10-minutes scheduled task on or off."""
+    from . import windows
+    if not windows.AVAILABLE:
+        print("On Linux, automatic runs use cron: see step 5 of the README.")
         return 1
-    rc = 0
-    rc |= run_job(rt, "morning forecast", lambda: forecast_job(rt, "morning", scheduled=True))
-    rc |= run_job(rt, "evening forecast", lambda: forecast_job(rt, "evening", scheduled=True))
-    rc |= run_job(rt, "warnings", lambda: warnings_job(rt, scheduled=True))
-    return rc
+    try:
+        if action == "on":
+            print(windows.turn_on())
+        elif action == "off":
+            print(windows.turn_off())
+        print(windows.describe(*windows.status()))
+    except windows.SchedulerError as e:
+        print(f"autorun: {e}", file=sys.stderr)
+        return 1
+    return 0
 
 
 # --------------------------------------------------------------------------
@@ -551,7 +626,13 @@ def failing_since(rt, job, ok=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="walkwx", description=__doc__.split("\n")[0])
     parser.add_argument("--config", help=f"config file (default {configlib.DEFAULT_PATH})")
+    parser.add_argument("--version", action="version", version=f"walkwx {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("setup", help="open the setup window")
+    p = sub.add_parser("selftest", help="check this computer has what walkwx needs")
+    p.add_argument("--online", action="store_true", help="also try downloading from BoM")
+    p = sub.add_parser("autorun", help="Windows: automatic runs every 10 minutes")
+    p.add_argument("action", choices=["on", "off", "status"])
     sub.add_parser("check", help="check config, schedule and places; sends nothing")
     p = sub.add_parser("places", help="list BoM forecast places as CSV")
     p.add_argument("states", nargs="*", default=sorted(bomlib.PRECIS_PRODUCTS),
@@ -567,6 +648,18 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
+    if args.command == "selftest":
+        return selftest(online=args.online)
+    if args.command == "autorun":
+        return autorun(args.action)
+    if args.command == "setup":
+        try:
+            from . import gui
+        except ImportError as e:
+            print(f"The setup window needs tkinter, which this Python doesn't have ({e}).",
+                  file=sys.stderr)
+            return 1
+        return gui.main(args.config)
     if args.command == "places":
         unknown = [s for s in args.states if s not in bomlib.PRECIS_PRODUCTS]
         if unknown:

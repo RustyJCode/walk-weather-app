@@ -1,15 +1,17 @@
 """Loading and checking config.toml (see config.example.toml)."""
-import os
 import re
-import stat
 import tomllib
 from dataclasses import dataclass
 from datetime import time
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-DEFAULT_PATH = Path("~/.config/walkwx/config.toml").expanduser()
+from . import files
+
+DEFAULT_PATH = files.config_dir() / "config.toml"
 NUMBER_RE = re.compile(r"^\+\d{8,15}$")
+NO_TZ_DATA = ("this computer has no time zone data for Python. Install it with: "
+              "python -m pip install tzdata")
 
 
 class ConfigError(Exception):
@@ -44,14 +46,22 @@ def _time(value, name):
         raise ConfigError(f"{name}: expected a time like \"06:00\", got {value!r}") from None
 
 
-def _person(entry, where):
-    if not isinstance(entry, dict) or not entry.get("number"):
-        raise ConfigError(f"{where}: needs a number, like {{ name = \"Sam\", number = \"+61491570156\" }}")
-    number = re.sub(r"[\s-]", "", str(entry["number"]))
+def normalise_number(text, where="number"):
+    """'0491 570 156' or '+61 491-570-156' -> '+61491570156'; ConfigError if
+    it isn't a phone number."""
+    number = re.sub(r"[\s().-]", "", str(text))
     if number.startswith("04") and len(number) == 10:   # Australian mobile written locally
         number = "+61" + number[1:]
     if not NUMBER_RE.match(number):
-        raise ConfigError(f"{where}: {entry['number']!r} is not a phone number like +61491570156")
+        raise ConfigError(f"{where}: {str(text)!r} is not a mobile number like 0491 570 156 "
+                          "or +61491570156")
+    return number
+
+
+def _person(entry, where):
+    if not isinstance(entry, dict) or not entry.get("number"):
+        raise ConfigError(f"{where}: needs a number, like {{ name = \"Sam\", number = \"+61491570156\" }}")
+    number = normalise_number(entry["number"], where)
     return {"name": str(entry.get("name") or number), "number": number}
 
 
@@ -60,25 +70,29 @@ def load(path=None):
     try:
         with open(path, "rb") as f:
             raw = tomllib.load(f)
-        mode = os.stat(path).st_mode
+        others_can_read = files.readable_by_others(path)
     except FileNotFoundError:
         raise ConfigError(f"no config file at {path} (copy config.example.toml there)") from None
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise ConfigError(f"cannot read {path}: {e}") from None
 
     notes = []
-    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+    if others_can_read:
         notes.append(f"{path} can be read by other users; it holds your ClickSend key "
                      f"and phone numbers. Fix with: chmod 600 {path}")
 
     try:
         tz = ZoneInfo(raw.get("timezone", "Australia/Sydney"))
     except (ZoneInfoNotFoundError, ValueError):
+        if not time_zone_data_ok():
+            raise ConfigError(NO_TZ_DATA) from None
         raise ConfigError(f"unknown timezone {raw.get('timezone')!r}") from None
 
+    # Optional here, so a test text can be sent before the sheet exists;
+    # anything that needs the schedule says so when it runs.
     schedule = str(raw.get("schedule", "")).strip()
     if not schedule:
-        raise ConfigError("schedule: give the Google Sheet's published CSV link or a file path")
+        notes.append("no schedule yet: add your Google Sheet's published CSV link")
 
     cs = raw.get("clicksend", {})
     people = raw.get("people", {})
@@ -112,7 +126,8 @@ def load(path=None):
         path=path,
         timezone=tz,
         schedule=schedule,
-        state_dir=Path(str(raw.get("state_dir", "~/.local/state/walkwx"))).expanduser(),
+        state_dir=(Path(str(raw["state_dir"])).expanduser() if raw.get("state_dir")
+                   else files.state_dir()),
         username=str(cs.get("username", "")),
         api_key=str(cs.get("api_key", "")),
         admin=admin,
@@ -122,6 +137,14 @@ def load(path=None):
         quiet_end=_time(quiet[1], "times.quiet_hours"),
         warnings=notes,
     )
+
+
+def time_zone_data_ok():
+    try:
+        ZoneInfo("Australia/Sydney")
+        return True
+    except ZoneInfoNotFoundError:
+        return False
 
 
 def require_clicksend(cfg):

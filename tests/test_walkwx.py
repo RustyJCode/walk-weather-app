@@ -17,7 +17,8 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from walkwx import bom, cli, config, messages, schedule, sms  # noqa: E402
+from walkwx import app, bom, cli, config, files, messages, schedule, settings, sms  # noqa: E402
+from walkwx import windows  # noqa: E402
 
 TZ = ZoneInfo("Australia/Hobart")
 D1 = date(2027, 1, 10)   # a Sunday
@@ -152,7 +153,7 @@ class FakeRuntime(cli.Runtime):
 CONFIG_TOML = """
 timezone = "Australia/Hobart"
 schedule = "schedule.csv"
-state_dir = "{state}"
+state_dir = '{state}'
 [clicksend]
 username = "u"
 api_key = "k"
@@ -397,7 +398,8 @@ class ConfigTests(unittest.TestCase):
         p = self.write(CONFIG_TOML.format(state="/tmp/x"), mode=0o644)
         cfg = config.load(p)
         self.assertEqual(cfg.admin["number"], "+61491570159")
-        self.assertTrue(any("chmod 600" in n for n in cfg.warnings))
+        # Linux warns; Windows keeps a user's AppData private, so there's nothing to warn about.
+        self.assertEqual(any("chmod 600" in n for n in cfg.warnings), not files.WINDOWS)
 
     def test_bad_values(self):
         for bad in ('number = "12345"', 'number = "+61491570157"'):
@@ -857,3 +859,223 @@ class BomDownloadTests(unittest.TestCase):
         with mock.patch.object(bom, "MAX_BYTES", 5000):
             with self.assertRaisesRegex(bom.BomError, "larger than"):
                 self.fetch(b"x" * 6000)
+
+
+# --------------------------------------------------------------------------
+# Files, settings window logic, Windows scheduling, walkwx.exe output
+# --------------------------------------------------------------------------
+
+class FilesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_lock_is_exclusive(self):
+        import threading
+        import time
+        lock = self.dir / "x.lock"
+        order = []
+        holding = threading.Event()
+
+        def hold():
+            with files.locked(lock):
+                holding.set()
+                time.sleep(0.6)
+                order.append("first done")
+        t = threading.Thread(target=hold)
+        t.start()
+        holding.wait(5)
+        with files.locked(lock):
+            order.append("second in")
+        t.join()
+        self.assertEqual(order, ["first done", "second in"])
+
+    def test_write_text_safely(self):
+        target = self.dir / "a.json"
+        files.save_json(target, {"b": 1, "a": [1, 2]})
+        files.write_text_safely(self.dir / "secret.toml", "key = 1\n", private=True)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"a": [1, 2], "b": 1})
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["a.json", "secret.toml"])
+        self.assertFalse(files.readable_by_others(self.dir / "secret.toml"))
+        if not files.WINDOWS:
+            os.chmod(target, 0o644)
+            self.assertTrue(files.readable_by_others(target))
+
+    def test_folders_follow_the_system(self):
+        if files.WINDOWS:
+            with mock.patch.dict(os.environ, {"APPDATA": r"C:\A", "LOCALAPPDATA": r"C:\L"}):
+                self.assertEqual(files.config_dir(), Path(r"C:\A") / "walkwx")
+                self.assertEqual(files.log_path(), Path(r"C:\L") / "walkwx" / "log.txt")
+        else:
+            self.assertEqual(files.config_dir(), Path.home() / ".config" / "walkwx")
+            self.assertEqual(files.log_path(), Path.home() / ".local" / "state" / "walkwx" / "log.txt")
+        self.assertEqual(config.DEFAULT_PATH, files.config_dir() / "config.toml")
+
+
+class SettingsFormTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "walkwx" / "config.toml"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def form(self, **kw):
+        base = dict(username="me@example.com", api_key='ab"c\\d', organiser_name="Rusty",
+                    organiser_number="0491 570 156", organiser_gets_texts=True,
+                    others=[("Carl", "0491570157"), ("Tony", "+61 491 570 158")],
+                    schedule="https://docs.google.com/x/pub?output=csv",
+                    timezone="Australia/Hobart")
+        base.update(kw)
+        return settings.Form(**base)
+
+    def test_save_and_load_round_trip(self):
+        self.assertEqual(settings.save_form(self.path, self.form()), [])
+        cfg = config.load(self.path)
+        self.assertEqual(cfg.api_key, 'ab"c\\d')
+        self.assertEqual(cfg.admin, {"name": "Rusty", "number": "+61491570156"})
+        self.assertEqual([(p["name"], p["number"]) for p in cfg.group],
+                         [("Rusty", "+61491570156"), ("Carl", "+61491570157"), ("Tony", "+61491570158")])
+        self.assertEqual(str(cfg.timezone), "Australia/Hobart")
+        back = settings.load_form(self.path)
+        self.assertEqual((back.organiser_name, back.organiser_gets_texts, back.others),
+                         ("Rusty", True, [("Carl", "+61491570157"), ("Tony", "+61491570158")]))
+        self.assertFalse(files.readable_by_others(self.path))
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], ["config.toml"])
+
+    def test_organiser_can_get_alerts_only(self):
+        settings.save_form(self.path, self.form(organiser_gets_texts=False))
+        cfg = config.load(self.path)
+        self.assertEqual([p["name"] for p in cfg.group], ["Carl", "Tony"])
+        self.assertFalse(settings.load_form(self.path).organiser_gets_texts)
+
+    def test_problems_are_reported_and_good_settings_kept(self):
+        self.assertEqual(settings.save_form(self.path, self.form()), [])
+        before = self.path.read_text(encoding="utf-8")
+        for bad, expect in ((dict(organiser_number="12345"), "doesn't look right"),
+                            (dict(organiser_name=" "), "Type your name"),
+                            (dict(others=[("Carl", "0491570157"), ("carl", "0491570158")]), "Two people"),
+                            (dict(others=[("Carl", "0491570156")]), "same mobile number"),
+                            (dict(timezone="Mars/Olympus"), "time zone")):
+            found = settings.save_form(self.path, self.form(**bad))
+            self.assertTrue(any(expect in f for f in found), (bad, found))
+        self.assertEqual(self.path.read_text(encoding="utf-8"), before)
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], ["config.toml"])
+
+    def test_keeps_settings_the_window_doesnt_show(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text('schedule = "x"\nstate_dir = \'C:\\Walk\\state\'\n'
+                             '[people]\nadmin = { name = "Rusty", number = "+614XXXXXXXX" }\n'
+                             '[times]\nevening_at = 17:00:00\nquiet_hours = ["22:00", "06:30"]\n',
+                             encoding="utf-8")
+        form = settings.load_form(self.path)          # half-finished file: still loads
+        self.assertEqual((form.organiser_name, form.organiser_number), ("Rusty", "+614XXXXXXXX"))
+        self.assertTrue(settings.save_form(self.path, form))     # placeholder number: refused
+        form.organiser_number = "0491570156"
+        self.assertEqual(settings.save_form(self.path, form), [])
+        cfg = config.load(self.path)
+        self.assertEqual(str(cfg.state_dir), str(Path(r"C:\Walk\state")))
+        self.assertEqual((cfg.evening_at.hour, cfg.quiet_start.hour, cfg.quiet_end.minute), (17, 22, 30))
+
+    def test_no_sheet_yet_is_allowed_and_explained(self):
+        self.assertEqual(settings.save_form(self.path, self.form(schedule="")), [])
+        cfg = config.load(self.path)
+        self.assertTrue(any("no schedule yet" in n for n in cfg.warnings))
+        with self.assertRaisesRegex(schedule.ScheduleError, "no schedule yet"):
+            schedule.read_source(cfg.schedule)
+
+    def test_missing_file_gives_empty_form(self):
+        form = settings.load_form(self.path)
+        self.assertEqual((form.organiser_name, form.others, form.timezone), ("", [], "Australia/Sydney"))
+
+
+class WindowsTaskTests(unittest.TestCase):
+    def test_task_definition(self):
+        xml = windows.task_xml(r"C:\Walk & Talk\walkwx.exe", "run", r"C:\Walk & Talk",
+                               start=datetime(2026, 12, 24, 10, 41, 37))
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(xml.encode("utf-16"))
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        text = lambda path: root.find(path, ns).text
+        self.assertEqual(text("t:Triggers/t:TimeTrigger/t:Repetition/t:Interval"), "PT10M")
+        self.assertEqual(text("t:Triggers/t:TimeTrigger/t:StartBoundary"), "2026-12-24T10:41:00")
+        self.assertEqual(text("t:Settings/t:DisallowStartIfOnBatteries"), "false")
+        self.assertEqual(text("t:Settings/t:StopIfGoingOnBatteries"), "false")
+        self.assertEqual(text("t:Settings/t:MultipleInstancesPolicy"), "IgnoreNew")
+        self.assertEqual(text("t:Actions/t:Exec/t:Command"), r"C:\Walk & Talk\walkwx.exe")
+        self.assertEqual(text("t:Actions/t:Exec/t:Arguments"), "run")
+        self.assertEqual(windows.parse_task(xml), (True, r"C:\Walk & Talk\walkwx.exe"))
+        self.assertEqual(windows.parse_task(xml.replace("<Enabled>true</Enabled>\n    <Hidden>",
+                                                        "<Enabled>false</Enabled>\n    <Hidden>"))[0], False)
+        self.assertEqual(windows.parse_task("not xml"), (None, None))
+
+    def test_run_command(self):
+        command, arguments, _ = windows.run_command()
+        self.assertIn("python", Path(command).name.lower())
+        self.assertEqual(arguments, "-m walkwx run")
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(sys, "executable", r"C:\Tools\walkwx.exe"):
+            command, arguments, workdir = windows.run_command()
+        self.assertEqual((command, arguments), (r"C:\Tools\walkwx.exe", "run"))
+
+    def test_risky_locations(self):
+        with mock.patch.dict(os.environ, {"TEMP": r"C:\Users\Ann\AppData\Local\Temp"}):
+            self.assertEqual(windows.risky_location(r"C:\Users\Ann\Downloads\walkwx.exe"),
+                             "your Downloads folder")
+            self.assertIn("temporary", windows.risky_location(
+                r"C:\Users\Ann\AppData\Local\Temp\Temp1_walkwx.zip\walkwx.exe"))
+            self.assertIsNone(windows.risky_location(r"C:\Users\Ann\Documents\walkwx\walkwx.exe"))
+
+    def test_describe(self):
+        self.assertIn("ON", windows.describe("on"))
+        self.assertIn("not set up", windows.describe("missing"))
+        self.assertIn("older copy", windows.describe("moved", r"D:\old\walkwx.exe"))
+
+
+class AppOutputTests(unittest.TestCase):
+    def test_output_goes_to_the_log_and_the_log_is_kept_small(self):
+        tmp = tempfile.TemporaryDirectory()
+        log = Path(tmp.name) / "log.txt"
+        log.write_text("x" * 50, encoding="utf-8")
+        saved = sys.stdout, sys.stderr
+        try:
+            with mock.patch.dict(os.environ, {"WALKWX_LOG": str(log)}), \
+                    mock.patch.object(app, "MAX_LOG", 10):
+                self.assertEqual(app.send_output_to_log(), log)
+                print("hello log")
+                self.assertEqual(app.main(["--version"]), 0)
+            sys.stdout.close()
+        finally:
+            sys.stdout, sys.stderr = saved
+        self.assertEqual((Path(tmp.name) / "log.previous.txt").read_text(encoding="utf-8"), "x" * 50)
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["hello log", f"walkwx {__import__('walkwx').__version__}"])
+        tmp.cleanup()
+
+    def test_nothing_changes_with_a_console(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("WALKWX_LOG", None)
+            self.assertIsNone(app.send_output_to_log())
+
+
+class RunRecordTests(Base):
+    def test_run_records_when_it_ran(self):
+        rt = self.rt(at(D1, 10, 0), {"IDT16710.xml": tas_forecast()})
+        self.assertEqual(self.tick(rt, at(D1, 10, 0)), 0)
+        self.assertEqual(cli.read_last_run(self.cfg.state_dir), (at(D1, 10, 0), True))
+        rt.bom_down = True
+        rt.schedule_csv = ""
+        self.tick(rt, at(D1, 10, 10))
+        self.assertEqual(cli.read_last_run(self.cfg.state_dir), (at(D1, 10, 10), False))
+        self.assertIsNone(cli.read_last_run(self.cfg.state_dir / "nowhere"))
+
+    def test_selftest_and_autorun_report(self):
+        self.assertEqual(cli.selftest(), 0)
+        out = self.out.getvalue()
+        self.assertIn("Time zones: OK", out)
+        self.assertIn("Settings file:", out)
+        if not windows.AVAILABLE:
+            self.assertEqual(cli.autorun("status"), 1)
+            self.assertIn("cron", self.out.getvalue())
