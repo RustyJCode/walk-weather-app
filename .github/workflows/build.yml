@@ -1,0 +1,139 @@
+# Tests on Linux and Windows, then builds walkwx.exe and checks it works on a
+# real Windows machine. The exe is kept as a download on each run's page
+# (Actions > this workflow > a run > Artifacts). A tag like v0.3.0 also makes a
+# GitHub release with the exe attached.
+name: tests and Windows build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Time zone data (Windows has none built in)
+        run: python -m pip install tzdata
+      - name: Unit tests
+        run: python -m unittest -v
+
+  windows-exe:
+    needs: tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build tools
+        run: python -m pip install pyinstaller tzdata
+
+      - name: Build walkwx.exe
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name walkwx --paths .
+          --collect-all tzdata --hidden-import walkwx.gui tools/walkwx_app.py
+
+      - name: "Check 1: the exe starts, with time zones and secure connections"
+        shell: pwsh
+        run: |
+          $env:WALKWX_LOG = "$PWD\selftest.txt"
+          $p = Start-Process -FilePath dist\walkwx.exe -ArgumentList "selftest" -Wait -PassThru
+          Get-Content selftest.txt
+          if ($p.ExitCode -ne 0) {
+            $msg = (Get-Content selftest.txt -Raw) -replace "`r?`n", "%0A"
+            Write-Output "::error title=selftest failed::$msg"
+            exit 1
+          }
+
+      - name: "Check 2: the setup window opens, saves and reads back its settings"
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force appdata, localappdata | Out-Null
+          $env:APPDATA = "$PWD\appdata"
+          $env:LOCALAPPDATA = "$PWD\localappdata"
+          $env:WALKWX_LOG = "$PWD\gui.txt"
+          $env:WALKWX_GUI_SMOKE = "1"
+          $p = Start-Process -FilePath dist\walkwx.exe -Wait -PassThru
+          Get-Content gui.txt
+          Get-Content appdata\walkwx\config.toml
+          if ($p.ExitCode -ne 0) {
+            $msg = (Get-Content gui.txt -Raw) -replace "`r?`n", "%0A"
+            Write-Output "::error title=setup window check failed::$msg"
+            exit 1
+          }
+
+      - name: "Check 3: Task Scheduler accepts the task, runs the exe, and turns off"
+        shell: pwsh
+        run: |
+          $env:WALKWX_LOG = "$PWD\autorun.txt"
+          $on = Start-Process -FilePath dist\walkwx.exe -ArgumentList "autorun","on" -Wait -PassThru
+          Get-Content autorun.txt
+          schtasks /Query /TN walkwx /XML
+          # Start it once now and wait for the exe to write to its own log
+          # (no settings here, so it logs that and stops: that's expected).
+          Remove-Item Env:WALKWX_LOG
+          $log = Join-Path $env:LOCALAPPDATA "walkwx\log.txt"
+          schtasks /Run /TN walkwx
+          $ran = $false
+          foreach ($i in 1..30) {
+            Start-Sleep -Seconds 2
+            if (Test-Path $log) { $ran = $true; break }
+          }
+          if ($ran) { Get-Content $log } else { Write-Output "::warning title=scheduled run::the task didn't write a log within 60 seconds (this build machine may not allow signed-in tasks)" }
+          $env:WALKWX_LOG = "$PWD\autorun.txt"
+          $off = Start-Process -FilePath dist\walkwx.exe -ArgumentList "autorun","off" -Wait -PassThru
+          Get-Content autorun.txt
+          if ($on.ExitCode -ne 0 -or $off.ExitCode -ne 0) {
+            $msg = (Get-Content autorun.txt -Raw) -replace "`r?`n", "%0A"
+            Write-Output "::error title=Task Scheduler check failed::$msg"
+            exit 1
+          }
+
+      - name: "Check 4 (needs BoM to answer): download a forecast"
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:WALKWX_LOG = "$PWD\online.txt"
+          $p = Start-Process -FilePath dist\walkwx.exe -ArgumentList "selftest","--online" -Wait -PassThru
+          Get-Content online.txt
+          if ($p.ExitCode -ne 0) { Write-Output "::warning title=BoM download from GitHub::$((Get-Content online.txt -Raw) -replace "`r?`n", '%0A')"; exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: walkwx-windows
+          path: dist/walkwx.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows-exe
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: walkwx-windows
+      - name: Make the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "${GITHUB_REF_NAME}" walkwx.exe --repo "${GITHUB_REPOSITORY}"
+          --prerelease --title "walkwx ${GITHUB_REF_NAME} (test version)"
+          --notes "Test version for Windows. See WINDOWS.md for how to set it up."

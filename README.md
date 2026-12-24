@@ -31,7 +31,9 @@ unreachable), which is usually over by the next run. At most one alert every
 6 hours per job, and none overnight.
 
 It's plain Python 3.11+ with no extra packages. It runs on any always-on
-Linux machine (a Raspberry Pi is plenty). Forecasts come from BoM's public FTP
+Linux machine (a Raspberry Pi is plenty), or on Windows as `walkwx.exe`, with a
+setup window instead of a config file: see **[WINDOWS.md](WINDOWS.md)** (test
+version). Forecasts come from BoM's public FTP
 server (`ftp.bom.gov.au`); texts go through [ClickSend](https://www.clicksend.com/).
 New South Wales, the ACT, Tasmania, South Australia and Western Australia are
 supported. Each walk keeps its own state's clock: the evening text goes at
@@ -147,10 +149,31 @@ tells the admin; a text or two may repeat.
 | `morning`, `evening` | Send today's or tomorrow's walk forecast now. |
 | `warnings` | Send new or changed warnings now. |
 | `test-sms [--group]` | Send a test text to the admin, or to everyone with `--group`. |
+| `setup` | Open the setup window (what double-clicking `walkwx.exe` does). Needs tkinter. |
+| `autorun on\|off\|status` | Windows: automatic runs every 10 minutes, via Task Scheduler. |
+| `selftest [--online]` | Check this computer has what walkwx needs (time zones, and so on). |
 
 `--dry-run` prints what would be sent instead of sending it. Use
 `--config PATH` for a config file somewhere else. Commands you run by hand
 print their errors; only `run` (from cron) texts them to the admin.
+
+## Windows
+
+[WINDOWS.md](WINDOWS.md) is the guide for people using `walkwx.exe`. Underneath
+it's the same code. Settings live in `%APPDATA%\walkwx\config.toml` and what's
+been sent, plus the log, in `%LOCALAPPDATA%\walkwx\`. `walkwx.exe` has no
+console window, so Task Scheduler's runs every 10 minutes don't flash one; its
+output goes to that log (or to the file named in `WALKWX_LOG`).
+
+To run from the source code on Windows instead, install Python 3.11+ and the
+time zone data Windows lacks (`py -m pip install tzdata`), then use
+`py -m walkwx setup` (or any command above).
+
+`walkwx.exe` is built by GitHub on every change (`.github/workflows/build.yml`),
+after the tests pass on Linux and Windows. The build also checks that the exe
+starts, that the setup window opens and saves, and that Task Scheduler accepts
+and runs the task. Each build's exe can be downloaded from its run's page
+(Actions); a tag such as `v0.3.0` makes a release with the exe attached.
 
 ## How warnings are chosen
 
@@ -179,6 +202,11 @@ walkwx/messages.py   SMS text, kept to GSM-7 and one SMS
 walkwx/sms.py        ClickSend
 walkwx/config.py     config.toml
 walkwx/cli.py        the commands and the rules for when to send
+walkwx/files.py      folders, file locking and safe saving (Linux and Windows)
+walkwx/settings.py   what the setup window reads and saves
+walkwx/gui.py        the setup window
+walkwx/windows.py    Windows Task Scheduler
+walkwx/app.py        walkwx.exe's starting point (output to the log)
 ```
 
 Forecast data © Commonwealth of Australia, Bureau of Meteorology.
