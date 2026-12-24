@@ -22,7 +22,10 @@ check conditions before you go.
 
 ## Setting up (about 20 minutes)
 
-1. **Download walkwx.exe** from the project's Releases page on GitHub.
+1. **Download walkwx.exe** from the project's Releases page:
+   https://github.com/RustyJCode/walk-weather-app/releases (under *Assets*).
+   Your browser may say it *isn't commonly downloaded*: choose **Keep** (in
+   Edge: click the three dots, then **Keep**, **Show more**, **Keep anyway**).
 
 2. **Give it a permanent home.** Open Documents, make a new folder called
    `walkwx`, and move `walkwx.exe` into it. Automatic texts use this copy, so

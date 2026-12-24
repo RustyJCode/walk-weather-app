@@ -127,13 +127,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: walkwx-windows
-      - name: Make the release
+          path: dist
+      - name: Make the release (a pre-release, marked as a test version)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "${GITHUB_REF_NAME}" walkwx.exe --repo "${GITHUB_REPOSITORY}"
-          --prerelease --title "walkwx ${GITHUB_REF_NAME} (test version)"
-          --notes "Test version for Windows. See WINDOWS.md for how to set it up."
+        run: |
+          cp .github/release-notes.md notes.md
+          printf '\n---\nSHA-256 of walkwx.exe: `%s`\n' "$(sha256sum dist/walkwx.exe | cut -d' ' -f1)" >> notes.md
+          gh release create "$GITHUB_REF_NAME" dist/walkwx.exe --repo "$GITHUB_REPOSITORY" \
+            --prerelease --title "walkwx ${GITHUB_REF_NAME#v} for Windows (test version)" \
+            --notes-file notes.md
